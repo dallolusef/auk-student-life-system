@@ -2,7 +2,7 @@
 
 University demo prototype (target April 2027) for recording unresolved student inquiries, assigning responsibility, tracking progress and follow-ups, and supporting management reporting.
 
-**Milestone 0, Phase A is foundation only.** This repository contains a local React shell and a FastAPI service with a SQLite connectivity check. It does not implement tickets, assignment, follow-ups, roles, or authentication. All labels are fictional. There is no real university data and no deployment.
+**Milestone 0.** Phase A is the local React shell, `GET /api/health`, and SQLite initialization. Phase B1 adds the `requests` table and the request API on that same SQLite file. The app does not assign requests, record follow-ups, change status after creation, or authenticate. All labels and sample records are fictional. There is no real university data and no deployment.
 
 Verification for this phase was done on **Linux** (Ubuntu, Python 3.12.3, Node.js v22.23.4, npm 10.9.9). The commands below are the macOS Apple Silicon startup path. They were not run on a Mac.
 
@@ -53,7 +53,7 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
 - Health: http://127.0.0.1:8000/api/health
 - Interactive API docs: http://127.0.0.1:8000/docs
 
-Startup creates `backend/data/auk_student_life.db` (gitignored). To initialize that file without leaving the server running:
+Startup creates `backend/data/auk_student_life.db` (gitignored) and any tables registered on the SQLAlchemy `Base`, including `requests`. To initialize that file without leaving the server running:
 
 ```bash
 python -m app.init_db
@@ -97,6 +97,62 @@ npm run build
 
 `npm run build` runs `tsc -b` and `vite build`. Lint uses oxlint. Backend tests use pytest and HTTPX against a temporary SQLite file.
 
+## Request API (Phase B1)
+
+The process listens on `http://127.0.0.1:8000`. There is no authentication. Sample records must be fictional. Interactive docs are at `http://127.0.0.1:8000/docs`.
+
+`POST /api/requests` creates one request and returns HTTP 201 with the stored JSON object. `status` is always `"New"`. The server sets `id`, `created_at`, and `updated_at`. Clients must not send those fields, or `status`. Any extra field is HTTP 422.
+
+`GET /api/requests` returns one page, newest first (`created_at` descending, then `id` descending):
+
+```json
+{"items": [], "total": 0, "limit": 20, "offset": 0}
+```
+
+`total` is the size of the whole collection. `limit` defaults to 20, and must be from 1 through 100. `offset` defaults to 0 and must be 0 or greater. Values outside those bounds, including non-integers, are HTTP 422. An `offset` past the last row is HTTP 200 with `"items": []` and the real `total`.
+
+`GET /api/requests/{request_id}` returns that request, or HTTP 404 with `{"detail":"Request not found"}`.
+
+Surrounding whitespace is removed from every text field before the value is checked. Empty and whitespace-only values are HTTP 422. `student_id` is a JSON string so leading zeros are stored. A JSON number is HTTP 422. `category` must be exactly one of:
+
+- `Clubs & Organizations`
+- `Student Employment`
+- `Allowances & Payments`
+- `Student Activities & Events`
+- `General Student Life Inquiries`
+- `Other Requests`
+
+`status` is one of `New`, `Pending`, `In Progress`, `Awaiting Student Response`, or `Resolved`. Phase B1 only writes `New`. There is no update or transition endpoint.
+
+Maximum lengths, after trimming:
+
+| Field | Maximum characters |
+| --- | --- |
+| `student_name` | 200 |
+| `student_id` | 32 |
+| `student_contact` | 254 |
+| `subject` | 200 |
+| `description` | 4000 |
+
+`student_contact` is free text (an email address, a phone number, or a similar contact string). It is not parsed as an email address. Timestamps are UTC and are serialized with a `Z` suffix.
+
+This is the HTTP 201 body from a fictional create on the Linux verification run:
+
+```json
+{
+  "id": 1,
+  "student_name": "Fictional Student",
+  "student_id": "00012345",
+  "student_contact": "fictional.student@example.test",
+  "category": "General Student Life Inquiries",
+  "subject": "Question about a campus club fair",
+  "description": "Fictional inquiry used to verify the local request API. No real student is involved.",
+  "status": "New",
+  "created_at": "2026-11-09T10:12:01.313455Z",
+  "updated_at": "2026-11-09T10:12:01.313455Z"
+}
+```
+
 ## Configuration
 
 | Variable | Where | Default |
@@ -109,4 +165,4 @@ npm run build
 
 ## Scope
 
-Phase A stops at the shell, health endpoint, and SQLite initialization. See `docs/DECISIONS.md` and `HANDOFF.md`.
+Phase A is the shell, health endpoint, and SQLite initialization. Phase B1 is the request table and the three request endpoints above. Assignment, follow-ups, status changes, the Requests screen, roles, and authentication are not in this phase. See `docs/DECISIONS.md` and `HANDOFF.md`.

@@ -1,7 +1,7 @@
 """SQLAlchemy 2.x setup for the local SQLite database.
 
-Phase A declares no tables. ``init_db`` still creates the database file and
-runs ``create_all`` so later phases can add models without a new bootstrap.
+``init_db`` creates the database file and runs ``create_all`` for every model
+registered on ``Base``. Phase B1 registers the ``requests`` table.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from app.config import get_database_url
 
 
 class Base(DeclarativeBase):
-    """Declarative base. No mapped tables in Phase A."""
+    """Declarative base shared by every mapped table."""
 
 
 engine: Engine | None = None
@@ -49,9 +49,13 @@ def init_engine(url: str | None = None) -> Engine:
 def init_db(url: str | None = None) -> Engine:
     """Create the SQLite file, if needed, and any declared tables.
 
-    Phase A has no mapped tables. A ``user_version`` write forces SQLite to
-    store a real database header instead of leaving a zero-byte file.
+    Importing the models registers them on ``Base`` before ``create_all``.
+    ``PRAGMA user_version`` stays 0. Phase B1 does not add a migration
+    version; ``create_all`` adds missing tables and does not drop data.
+    The pragma still forces a real SQLite header if nothing else is written.
     """
+    import app.models  # noqa: F401  Registers StudentRequest on Base.metadata.
+
     bound = init_engine(url)
     Base.metadata.create_all(bind=bound)
     with bound.begin() as connection:

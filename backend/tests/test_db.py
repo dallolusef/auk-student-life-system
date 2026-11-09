@@ -22,7 +22,7 @@ def test_relative_sqlite_url_resolves_from_backend_root(monkeypatch) -> None:
     assert url == "sqlite:///" + expected
 
 
-def test_init_db_creates_sqlite_file_without_tables(tmp_path, monkeypatch) -> None:
+def test_init_db_creates_sqlite_file_and_requests_table(tmp_path, monkeypatch) -> None:
     db_file = tmp_path / "nested" / "auk.db"
     url = "sqlite:///" + db_file.resolve().as_posix()
     monkeypatch.setenv("DATABASE_URL", url)
@@ -31,16 +31,30 @@ def test_init_db_creates_sqlite_file_without_tables(tmp_path, monkeypatch) -> No
 
     assert db_file.is_file()
     assert db_file.read_bytes().startswith(b"SQLite format 3")
-    assert inspect(bound).get_table_names() == []
+    assert inspect(bound).get_table_names() == ["requests"]
+    columns = {column["name"] for column in inspect(bound).get_columns("requests")}
+    assert columns == {
+        "id",
+        "student_name",
+        "student_id",
+        "student_contact",
+        "category",
+        "subject",
+        "description",
+        "status",
+        "created_at",
+        "updated_at",
+    }
     with bound.connect() as connection:
         assert connection.execute(text("SELECT 1")).scalar_one() == 1
+        assert connection.execute(text("PRAGMA user_version")).scalar_one() == 0
 
 
 def test_init_db_is_idempotent(database_url: str) -> None:
     first = init_db(database_url)
     second = init_db(database_url)
-    assert inspect(first).get_table_names() == []
-    assert inspect(second).get_table_names() == []
+    assert inspect(first).get_table_names() == ["requests"]
+    assert inspect(second).get_table_names() == ["requests"]
 
 
 def test_get_db_yields_a_working_session(database_url: str) -> None:
@@ -51,6 +65,37 @@ def test_get_db_yields_a_working_session(database_url: str) -> None:
         assert session.execute(text("SELECT 1")).scalar_one() == 1
     finally:
         generator.close()
+
+
+def test_init_db_keeps_existing_request_rows(database_url: str) -> None:
+    from sqlalchemy.orm import Session
+
+    from app import database
+    from app.models import StudentRequest
+
+    init_db(database_url)
+    assert database.engine is not None
+    with Session(database.engine) as session:
+        session.add(
+            StudentRequest(
+                student_name="Fictional Student",
+                student_id="00012345",
+                student_contact="fictional.student@example.test",
+                category="Other Requests",
+                subject="Keep this row",
+                description="A second init_db call must not delete this fictional row.",
+            )
+        )
+        session.commit()
+
+    init_db(database_url)
+    assert database.engine is not None
+    with Session(database.engine) as session:
+        count = session.execute(text("SELECT COUNT(*) FROM requests")).scalar_one()
+        stored_id = session.execute(text("SELECT student_id FROM requests")).scalar_one()
+
+    assert count == 1
+    assert stored_id == "00012345"
 
 
 def test_check_database_reports_error_when_file_cannot_open(tmp_path) -> None:

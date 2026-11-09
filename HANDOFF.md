@@ -1,6 +1,70 @@
 # Handoff — Milestone 0
 
-Phase B1 is the latest backend slice. Phase A evidence is kept below as the record of that phase. Verification for both phases was done on **Linux**, not macOS.
+Phase B2 is the latest slice: the Create Request page. Phase B1 and Phase A evidence are kept below. Verification for every phase was done on **Linux**, not macOS.
+
+## Phase B2 — create request page
+
+Date: 9 November 2026. Branch: `feature/m0-phase-b2-create-request-ui`, created from `48871ec4de3f026ca4ad60591c9074e2571e4157` (`origin/main`, merge of PR #2). Verification environment: **Linux** 6.12.113+ x86_64, Python 3.12.3, Node.js v22.23.4, npm 10.9.9. Not run on macOS.
+
+Phase B2 adds a responsive Create Request screen in the existing shell. It posts fictional requests to the Phase B1 `POST /api/requests` endpoint. It does not list requests, assign them, change status, or modify `backend/`.
+
+### What is done
+
+- Route `/requests/new`, linked as **Create Request** in the sidebar. `/requests` stays the list placeholder. That nav item is an exact match, so it does not stay active on the create page.
+- Desktop layout is two columns. The main column is Student Information, Request Details, and Submit. The side column is Request Guidelines, required-field rules, and a fictional-data notice. Below the `lg` breakpoint the columns stack, form first.
+- Fields match `RequestCreate`: `student_name` (200), `student_id` (32, text), `student_contact` (254), `category` (the six labels), `subject` (200), `description` (4000). The JSON body is only those six keys.
+- Empty and whitespace-only values are rejected before the request is sent. Maximum lengths are checked after trimming. Errors use `aria-invalid` and `aria-describedby`. A 422 body is mapped onto fields when `loc` names one. Network failures keep the typed values. The submit control is disabled while the request is in flight, and a lock ignores a second submit. Success shows the returned id and status, and **Create another request** is what clears the form.
+- Accent color is the burgundy `--primary` / `--sidebar-primary` token. Cards stay white. Icons are `lucide-react`. New shadcn source files: `field`, `select`, `textarea`, and `label`.
+- Frontend tests use Vitest, React Testing Library, and jsdom. There was no frontend test runner before this phase.
+
+### Verification evidence
+
+Commands were run from this Linux machine.
+
+`cd frontend && npm test`
+
+```text
+Test Files  3 passed (3)
+     Tests  17 passed (17)
+  Duration  3.71s
+```
+
+`cd frontend && npm run lint` exited 0. oxlint reported warnings only, in the same pre-existing files as Phase A (`button.tsx`, `badge.tsx`, `sidebar.tsx`, `use-mobile.ts`, `health-context.tsx`). No new warning, and no error.
+
+`cd frontend && npm run build` exited 0. `tsc -b` passed. Vite 8.3.6 transformed 2395 modules and built in 455ms. It warned that the JS chunk is 500.62 kB.
+
+`cd backend && .venv/bin/python -m pytest`
+
+```text
+...........................................                              [100%]
+43 passed in 0.70s
+```
+
+`git diff --stat origin/main -- backend` produced no output.
+
+Uvicorn was already covering Phase B1. For this check it was started again with `uvicorn app.main:app --host 127.0.0.1 --port 8000`, and `npm run dev` served http://127.0.0.1:5173/. `curl` through the Vite proxy returned the health JSON with `database.status` `ok`.
+
+Headless Chrome on Linux submitted a fictional request from the Create Request page. The browser sent only the six fields. The response was HTTP 201:
+
+```json
+{"id":1,"student_name":"Fictional Student","student_id":"00012345","student_contact":"fictional.student@example.test","category":"General Student Life Inquiries","subject":"Question about a campus club fair","description":"Fictional inquiry used to verify the create request page. No real student is involved.","status":"New","created_at":"2026-11-09T11:23:44.137141Z","updated_at":"2026-11-09T11:23:44.137141Z"}
+```
+
+The page showed request ID 1 and status New. The same pass confirmed all six categories, the dashboard heading, and **Database ok**. At 390px the form and the side notes stacked (`left` 16 for both, second block below the form). Later screenshot checks created additional fictional rows (ids 2–4). Those rows are in the gitignored SQLite file only.
+
+### Known limitations
+
+- Verified on Linux only.
+- The request list, assignment, follow-up, status changes, reporting, and authentication are still absent.
+- oxlint still exits 0 with the Phase A warnings. `npm audit` still reports the same 6 issues under the `shadcn` CLI package.
+- The production JS chunk is just over Vite's 500 kB warning threshold.
+- No pull request was opened.
+
+### Next steps (not started)
+
+The request list screen, still with fictional data. Status transitions, assignment, follow-ups, reports, and authentication are separate work and are not part of B2.
+
+
 
 ## Phase B1 — request database and API
 

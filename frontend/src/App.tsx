@@ -4,6 +4,7 @@ import { Route, Routes } from "react-router-dom"
 import { AppShell } from "@/components/app-shell"
 import { HealthProvider } from "@/components/health-context"
 import { PlaceholderPage } from "@/components/placeholder-page"
+import { CreateRequestPage } from "@/pages/create-request-page"
 import { DashboardPage } from "@/pages/dashboard-page"
 import { SettingsPage } from "@/pages/settings-page"
 
@@ -19,10 +20,11 @@ export default function App() {
               <PlaceholderPage
                 title="Requests"
                 icon={<InboxIcon />}
-                description="Unresolved inquiries, assignment, and follow-up will be added in a later phase. No request records exist in this build."
+                description="The request list is not in this phase. Use Create Request to record a fictional inquiry. Assignment and follow-up are still deferred."
               />
             }
           />
+          <Route path="/requests/new" element={<CreateRequestPage />} />
           <Route
             path="/reports"
             element={

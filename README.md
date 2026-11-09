@@ -2,7 +2,7 @@
 
 University demo prototype (target April 2027) for recording unresolved student inquiries, assigning responsibility, tracking progress and follow-ups, and supporting management reporting.
 
-**Milestone 0.** Phase A is the local React shell, `GET /api/health`, and SQLite initialization. Phase B1 adds the `requests` table and the request API on that same SQLite file. The app does not assign requests, record follow-ups, change status after creation, or authenticate. All labels and sample records are fictional. There is no real university data and no deployment.
+**Milestone 0.** Phase A is the local React shell, `GET /api/health`, and SQLite initialization. Phase B1 adds the `requests` table and the request API on that same SQLite file. Phase B2 adds the Create Request page, which posts fictional inquiries to that API. The app does not list requests, assign them, record follow-ups, change status after creation, or authenticate. All labels and sample records are fictional. There is no real university data and no deployment.
 
 Verification for this phase was done on **Linux** (Ubuntu, Python 3.12.3, Node.js v22.23.4, npm 10.9.9). The commands below are the macOS Apple Silicon startup path. They were not run on a Mac.
 
@@ -77,6 +77,14 @@ The dev server proxies `/api` to `http://127.0.0.1:8000`. The shell calls `GET /
 
 `frontend/.env.example` documents `VITE_API_BASE_URL` (leave empty to use the proxy) and `DEV_PROXY_TARGET`.
 
+## Create a request
+
+Open http://127.0.0.1:5173/requests/new, or choose **Create Request** in the sidebar. The page does not replace the Requests placeholder.
+
+Enter fictional student information and request details, then choose **Submit request**. Every field is required. Spaces alone are rejected. Student ID is text, so leading zeros stay. On success the page shows the new request ID and status **New**, and it keeps what you typed until you choose **Create another request**. A failed submit, including a server validation error or a network error, also keeps what you typed.
+
+The browser posts only these six fields to `POST /api/requests`: `student_name`, `student_id`, `student_contact`, `category`, `subject`, and `description`.
+
 ## Tests and production build
 
 Backend, with the virtualenv activated:
@@ -91,11 +99,12 @@ Frontend:
 
 ```bash
 cd frontend
+npm test
 npm run lint
 npm run build
 ```
 
-`npm run build` runs `tsc -b` and `vite build`. Lint uses oxlint. Backend tests use pytest and HTTPX against a temporary SQLite file.
+`npm test` runs Vitest and React Testing Library against mocked API responses. `npm run build` runs `tsc -b` and `vite build`. Lint uses oxlint. Backend tests use pytest and HTTPX against a temporary SQLite file.
 
 ## Request API (Phase B1)
 
@@ -165,4 +174,4 @@ This is the HTTP 201 body from a fictional create on the Linux verification run:
 
 ## Scope
 
-Phase A is the shell, health endpoint, and SQLite initialization. Phase B1 is the request table and the three request endpoints above. Assignment, follow-ups, status changes, the Requests screen, roles, and authentication are not in this phase. See `docs/DECISIONS.md` and `HANDOFF.md`.
+Phase A is the shell, health endpoint, and SQLite initialization. Phase B1 is the request table and the three request endpoints above. Phase B2 is the Create Request page. Assignment, follow-ups, status changes, the request list, roles, and authentication are not in this phase. See `docs/DECISIONS.md` and `HANDOFF.md`.

@@ -102,6 +102,39 @@ SQLite's datetime type drops timezone information. `UtcDateTime` converts values
 ### Still deferred
 
 - Changing status after insert, assignment, follow-ups, and reports
-- The Requests screen (frontend files were not modified)
+- The request list (Phase B1 did not modify frontend files)
 - Roles and authentication
-- Playwright, deployment, and any hosted database
+- Playwright as a project dependency, deployment, and any hosted database
+
+## Phase B2 — create request page
+
+### What was added
+
+- `frontend/src/pages/create-request-page.tsx` at `/requests/new`.
+- `frontend/src/lib/requests.ts` for the six-field payload, client validation, and `POST /api/requests`.
+- shadcn source for `field`, `select`, `textarea`, and `label`. No new runtime npm package. The generated `field.tsx` referenced the `React` namespace without importing it. This project's `tsconfig.app.json` limits automatic types to `vite/client`, so those references were changed to a type import.
+- A **Create Request** sidebar item. `/requests` remains the placeholder list. `isCurrent` treats `/requests` as an exact path so `/requests/new` does not highlight it.
+
+### API payload
+
+The page builds one object with exactly `student_name`, `student_id`, `student_contact`, `category`, `subject`, and `description`. It does not send `id`, `status`, `created_at`, or `updated_at`. Values are trimmed before they are sent, which matches `RequestCreate` (`str_strip_whitespace=True`). `student_id` stays a string. Category values are the six `RequestCategory` labels.
+
+Client checks reject an empty string and a whitespace-only string, and they reject a trimmed value longer than the documented maximum. A FastAPI 422 `detail` list is mapped when `loc` contains one of those field names. Other 422 messages stay on the form-level alert. `fetch` failures do the same. Typed values stay until **Create another request** after a 201, or until the user edits them after an error.
+
+### Color
+
+Light-mode `--primary`, `--ring`, `--sidebar-primary`, and `--sidebar-ring` are burgundy (`oklch(0.37 0.13 18)` for the fill, `oklch(0.52 0.12 18)` for the ring). Cards, background, and muted surfaces stay neutral. Dark-mode primary is a lighter burgundy so the same tokens still have contrast. No university logo or external image was added.
+
+### Frontend tests
+
+Phase A and B1 had no frontend test runner. This phase adds devDependencies only:
+
+| Package | Installed range |
+| --- | --- |
+| vitest | 5.1.0 |
+| @testing-library/react | 16.3.3 |
+| @testing-library/user-event | 14.6.8 |
+| @testing-library/jest-dom | 7.0.1 |
+| jsdom | 31.0.0 |
+
+`npm test` is `vitest run`. jsdom does not provide `matchMedia`, which the existing sidebar hook calls, so the test setup supplies a stub. Tests mock `fetch`. GitHub Actions runs `npm test` between lint and build. Playwright is still not a project dependency. The browser check for this phase used the machine's Chrome directly.

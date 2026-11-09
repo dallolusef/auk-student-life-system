@@ -3,7 +3,10 @@ import { describe, expect, it } from "vitest"
 import {
   EMPTY_REQUEST_FORM,
   FIELD_LIMITS,
+  SEARCH_MAX_LENGTH,
   fieldErrorsFromDetail,
+  parseRequestId,
+  parseRequestListParams,
   toCreatePayload,
   validateRequestForm,
   type RequestFormValues,
@@ -92,6 +95,36 @@ describe("toCreatePayload", () => {
       subject: "Question about a campus club fair",
       description: "First line.\n\nSecond line.",
     })
+  })
+})
+
+describe("parseRequestListParams", () => {
+  it("reads filters and a page, and drops malformed values", () => {
+    expect(
+      parseRequestListParams(
+        new URLSearchParams(
+          "q=%20%20fair%20&category=Student+Employment&status=Pending&page=3",
+        ),
+      ),
+    ).toEqual({
+      q: "fair",
+      category: "Student Employment",
+      status: "Pending",
+      page: 3,
+    })
+
+    const malformed = parseRequestListParams(
+      new URLSearchParams({
+        q: "x".repeat(SEARCH_MAX_LENGTH + 1),
+        category: "Housing",
+        status: "Closed",
+        page: "-2",
+      }),
+    )
+    expect(malformed).toEqual({ q: "", category: "", status: "", page: 1 })
+    expect(parseRequestId("12")).toBe(12)
+    expect(parseRequestId("abc")).toBeNull()
+    expect(parseRequestId("0")).toBeNull()
   })
 })
 

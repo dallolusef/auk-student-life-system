@@ -138,3 +138,27 @@ Phase A and B1 had no frontend test runner. This phase adds devDependencies only
 | jsdom | 31.0.0 |
 
 `npm test` is `vitest run`. jsdom does not provide `matchMedia`, which the existing sidebar hook calls, so the test setup supplies a stub. Tests mock `fetch`. GitHub Actions runs `npm test` between lint and build. Playwright is still not a project dependency. The browser check for this phase used the machine's Chrome directly.
+
+## Phase B3 — request list, search, and read-only detail
+
+### What was added
+
+- `GET /api/requests` accepts optional `q`, `category`, and `status`. Filters combine with AND. `total` counts the filtered rows. `limit`, `offset`, newest-first ordering (`created_at` descending, then `id` descending), and the `{items, total, limit, offset}` envelope are unchanged.
+- `q` is trimmed. Empty after trimming is no filter. Longer than 200 characters after trimming is HTTP 422. The match is a case-insensitive substring of `subject`, `student_name`, or `student_id`. `%`, `_`, and `\` are matched as literal characters through a bound `LIKE` pattern with an `ESCAPE` clause. The SQL is not built by string concatenation.
+- `category` must be a `RequestCategory` value and `status` must be a `RequestStatus` value. Anything else is HTTP 422.
+- `apply_request_filters` in `backend/app/requests.py` is the only place list filters are applied. A later access rule — a Student sees their own requests, a Student Employee or other staff member sees the requests they are permitted to see, and a Supervisor sees all — belongs in that function. This phase does not implement roles.
+- `/requests` replaces the placeholder. It has search, category, status, and previous/next paging. `q`, `category`, `status`, and `page` live in the URL. Page size is 20. Changing a filter returns to page 1. Unknown category or status, a non-numeric or non-positive page, and a search longer than 200 characters are ignored instead of being sent to the API.
+- `/requests/:id` is read-only. A non-numeric id is shown as not found and does not call the API. The back link keeps the list query string when the row was opened from the list.
+- `frontend/src/components/ui/table.tsx` is the shadcn table source, added through the existing component style. No new runtime npm or Python package.
+
+### List responses are not an access-control boundary
+
+The list screen does not show `student_contact` or `description`. That is only a display choice. `GET /api/requests` and `GET /api/requests/{id}` still return the full `RequestRead` object, including contact and description, to any caller who can reach the process. That is acceptable only for this local fictional demo.
+
+When Microsoft Entra ID sign-in is added — a future phase that needs AUK IT approval — the server must enforce who can see which rows inside `apply_request_filters`. The browser cannot be the place that rule lives. `student_id` on a request must not become the login identity. A person signs in as themselves; a request merely stores the fictional student identifier it is about.
+
+The list payload can stay a full record until that sign-in work. After authentication exists, a summary list schema (without contact and description) is worth adding so a list response does not hand every caller the fields the screen hides.
+
+Search text is stored in the page URL (`q`). Browsers, the dev server, and proxies can write that query string to logs. Do not type real student names or identifiers into it.
+
+Ownership and assignment columns are not in this phase. Adding them later needs a non-destructive migration tool, such as Alembic. `init_db()` and `create_all` must not be used to drop or rewrite the existing `requests` table. `PRAGMA user_version` is still not a schema version.

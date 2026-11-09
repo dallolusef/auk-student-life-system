@@ -160,8 +160,8 @@ export function CreateRequestPage() {
         </h1>
         <p className="max-w-2xl text-sm text-muted-foreground">
           Record one fictional student inquiry. The request is saved with
-          status New. This page does not assign it, change that status, or
-          list other requests.
+          status New. This page does not assign it or change that status.
+          Open Requests to see what has been saved.
         </p>
       </div>
 

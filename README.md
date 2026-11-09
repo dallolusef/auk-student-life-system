@@ -2,7 +2,7 @@
 
 University demo prototype (target April 2027) for recording unresolved student inquiries, assigning responsibility, tracking progress and follow-ups, and supporting management reporting.
 
-**Milestone 0.** Phase A is the local React shell, `GET /api/health`, and SQLite initialization. Phase B1 adds the `requests` table and the request API on that same SQLite file. Phase B2 adds the Create Request page, which posts fictional inquiries to that API. The app does not list requests, assign them, record follow-ups, change status after creation, or authenticate. All labels and sample records are fictional. There is no real university data and no deployment.
+**Milestone 0.** Phase A is the local React shell, `GET /api/health`, and SQLite initialization. Phase B1 adds the `requests` table and the request API on that same SQLite file. Phase B2 adds the Create Request page. Phase B3 adds the request list, search, filters, and a read-only request page. The app does not assign requests, record follow-ups, change status after creation, or authenticate. All labels and sample records are fictional. There is no real university data and no deployment.
 
 Verification for this phase was done on **Linux** (Ubuntu, Python 3.12.3, Node.js v22.23.4, npm 10.9.9). The commands below are the macOS Apple Silicon startup path. They were not run on a Mac.
 
@@ -79,11 +79,32 @@ The dev server proxies `/api` to `http://127.0.0.1:8000`. The shell calls `GET /
 
 ## Create a request
 
-Open http://127.0.0.1:5173/requests/new, or choose **Create Request** in the sidebar. The page does not replace the Requests placeholder.
+Open http://127.0.0.1:5173/requests/new, or choose **Create Request** in the sidebar.
 
 Enter fictional student information and request details, then choose **Submit request**. Every field is required. Spaces alone are rejected. Student ID is text, so leading zeros stay. On success the page shows the new request ID and status **New**, and it keeps what you typed until you choose **Create another request**. A failed submit, including a server validation error or a network error, also keeps what you typed.
 
 The browser posts only these six fields to `POST /api/requests`: `student_name`, `student_id`, `student_contact`, `category`, `subject`, and `description`.
+
+## Browse requests
+
+Open http://127.0.0.1:5173/requests, or choose **Requests** in the sidebar. The list is newest first. Each row shows the request ID, subject, student name, category, status, and created date. Contact and description stay on the request page. That is a display choice, not a permission check: the API still returns the full record.
+
+Search matches subject, student name, or student ID. Category and status narrow the same page. **Previous** and **Next** move through pages of 20. The line under the list reads `Showing X–Y of Z`. At a narrow width the rows become cards. Choose a row to open `/requests/<id>`. **Back to requests** returns to the list, including the search you had open when you came from that list.
+
+The list keeps its choices in the query string:
+
+| Param | Meaning |
+| --- | --- |
+| `q` | Search text. Spaces at the ends are ignored. More than 200 characters is ignored by the page. |
+| `category` | One of the six category labels. An unknown value is ignored. |
+| `status` | `New`, `Pending`, `In Progress`, `Awaiting Student Response`, or `Resolved`. An unknown value is ignored. |
+| `page` | Page number, starting at 1. A missing, zero, or non-numeric page is page 1. |
+
+Example: http://127.0.0.1:5173/requests?q=000123&category=Clubs%20%26%20Organizations&status=New&page=1
+
+Refresh keeps those filters. The browser back and forward buttons move between them. A search string can show up in dev-server logs, so keep using fictional values.
+
+`/requests/abc` and any other non-numeric id show **Request not found** without calling the API. A numeric id that is not in the database shows the same message from HTTP 404.
 
 ## Tests and production build
 
@@ -118,7 +139,17 @@ The process listens on `http://127.0.0.1:8000`. There is no authentication. Samp
 {"items": [], "total": 0, "limit": 20, "offset": 0}
 ```
 
-`total` is the size of the whole collection. `limit` defaults to 20, and must be from 1 through 100. `offset` defaults to 0 and must be 0 or greater. Values outside those bounds, including non-integers, are HTTP 422. An `offset` past the last row is HTTP 200 with `"items": []` and the real `total`.
+`total` is the number of rows that match the filters, ignoring `limit` and `offset`. With no filters it is the size of the whole collection. `limit` defaults to 20, and must be from 1 through 100. `offset` defaults to 0 and must be 0 or greater. Values outside those bounds, including non-integers, are HTTP 422. An `offset` past the last matching row is HTTP 200 with `"items": []` and the filtered `total`.
+
+Optional list filters, combined with AND:
+
+| Param | Rule |
+| --- | --- |
+| `q` | Trimmed. Empty after trimming is ignored. Longer than 200 characters is HTTP 422. Case-insensitive partial match on `subject`, `student_name`, or `student_id`. `%`, `_`, and `\` are literal characters, not wildcards. |
+| `category` | An approved category label, or HTTP 422. |
+| `status` | An approved status, or HTTP 422. |
+
+`GET /api/requests?q=000123` matches a stored `student_id` of `00012345`. The response items are still full request objects.
 
 `GET /api/requests/{request_id}` returns that request, or HTTP 404 with `{"detail":"Request not found"}`.
 
@@ -174,4 +205,4 @@ This is the HTTP 201 body from a fictional create on the Linux verification run:
 
 ## Scope
 
-Phase A is the shell, health endpoint, and SQLite initialization. Phase B1 is the request table and the three request endpoints above. Phase B2 is the Create Request page. Assignment, follow-ups, status changes, the request list, roles, and authentication are not in this phase. See `docs/DECISIONS.md` and `HANDOFF.md`.
+Phase A is the shell, health endpoint, and SQLite initialization. Phase B1 is the request table and the three request endpoints above. Phase B2 is the Create Request page. Phase B3 is the request list, search, filters, and read-only detail page. Assignment, follow-ups, status changes, roles, and authentication are not in this phase. See `docs/DECISIONS.md` and `HANDOFF.md`.

@@ -11,6 +11,19 @@ export const REQUEST_CATEGORIES = [
 
 export type RequestCategory = (typeof REQUEST_CATEGORIES)[number]
 
+export const REQUEST_STATUSES = [
+  "New",
+  "Pending",
+  "In Progress",
+  "Awaiting Student Response",
+  "Resolved",
+] as const
+
+export type RequestStatus = (typeof REQUEST_STATUSES)[number]
+
+export const SEARCH_MAX_LENGTH = 200
+export const REQUEST_PAGE_SIZE = 20
+
 export const REQUEST_FIELDS = [
   "student_name",
   "student_id",
@@ -68,14 +81,40 @@ export type StoredRequest = RequestCreatePayload & {
   updated_at: string
 }
 
+export type RequestListParams = {
+  q: string
+  category: RequestCategory | ""
+  status: RequestStatus | ""
+  page: number
+}
+
+export type RequestListQuery = {
+  q?: string
+  category?: RequestCategory
+  status?: RequestStatus
+  limit?: number
+  offset?: number
+}
+
+export type RequestListResponse = {
+  items: StoredRequest[]
+  total: number
+  limit: number
+  offset: number
+}
+
 const FIELD_SET = new Set<string>(REQUEST_FIELDS)
 
 function isRequestField(value: string): value is RequestField {
   return FIELD_SET.has(value)
 }
 
-function isRequestCategory(value: string): value is RequestCategory {
+export function isRequestCategory(value: string): value is RequestCategory {
   return (REQUEST_CATEGORIES as readonly string[]).includes(value)
+}
+
+export function isRequestStatus(value: string): value is RequestStatus {
+  return (REQUEST_STATUSES as readonly string[]).includes(value)
 }
 
 export function validateRequestForm(values: RequestFormValues): FieldErrors {
@@ -127,6 +166,91 @@ export function toCreatePayload(values: RequestFormValues): RequestCreatePayload
     subject: values.subject.trim(),
     description: values.description.trim(),
   }
+}
+
+const REQUEST_DATE = new Intl.DateTimeFormat("en-GB", {
+  day: "numeric",
+  month: "short",
+  year: "numeric",
+  timeZone: "UTC",
+})
+
+const REQUEST_TIMESTAMP = new Intl.DateTimeFormat("en-GB", {
+  day: "numeric",
+  month: "short",
+  year: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+  timeZone: "UTC",
+})
+
+export function formatRequestDate(value: string): string {
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) {
+    return value
+  }
+  return REQUEST_DATE.format(date)
+}
+
+export function formatRequestTimestamp(value: string): string {
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) {
+    return value
+  }
+  return `${REQUEST_TIMESTAMP.format(date)} UTC`
+}
+
+export function parseRequestListParams(search: URLSearchParams): RequestListParams {
+  const trimmed = (search.get("q") ?? "").trim()
+  const category = search.get("category") ?? ""
+  const status = search.get("status") ?? ""
+  return {
+    q: trimmed.length > 0 && trimmed.length <= SEARCH_MAX_LENGTH ? trimmed : "",
+    category: isRequestCategory(category) ? category : "",
+    status: isRequestStatus(status) ? status : "",
+    page: parsePage(search.get("page")),
+  }
+}
+
+function parsePage(value: string | null): number {
+  if (value == null || !/^\d+$/.test(value)) {
+    return 1
+  }
+  const page = Number(value)
+  if (!Number.isSafeInteger(page) || page < 1) {
+    return 1
+  }
+  const offset = (page - 1) * REQUEST_PAGE_SIZE
+  if (!Number.isSafeInteger(offset)) {
+    return 1
+  }
+  return page
+}
+
+export function parseRequestId(value: string | undefined): number | null {
+  if (!value || !/^\d+$/.test(value)) {
+    return null
+  }
+  const id = Number(value)
+  if (!Number.isSafeInteger(id) || id < 1) {
+    return null
+  }
+  return id
+}
+
+export class RequestApiError extends Error {
+  readonly status: number | null
+
+  constructor(message: string, status: number | null) {
+    super(message)
+    this.name = "RequestApiError"
+    this.status = status
+  }
+}
+
+export function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === "AbortError"
 }
 
 export class RequestSubmissionError extends Error {
@@ -299,6 +423,132 @@ export async function createRequest(
       "The server response was missing the request id. Your entries are still in the form.",
       response.status,
     )
+  }
+  return parsed
+}
+
+function isRequestListResponse(value: unknown): value is RequestListResponse {
+  if (!value || typeof value !== "object") {
+    return false
+  }
+  const record = value as Record<string, unknown>
+  return (
+    Array.isArray(record.items) &&
+    record.items.every(isStoredRequest) &&
+    typeof record.total === "number" &&
+    Number.isInteger(record.total) &&
+    typeof record.limit === "number" &&
+    Number.isInteger(record.limit) &&
+    typeof record.offset === "number" &&
+    Number.isInteger(record.offset)
+  )
+}
+
+async function readJson(response: Response): Promise<unknown> {
+  try {
+    return await response.json()
+  } catch {
+    return undefined
+  }
+}
+
+export async function listRequests(
+  query: RequestListQuery = {},
+  signal?: AbortSignal,
+): Promise<RequestListResponse> {
+  const params = new URLSearchParams()
+  const q = query.q?.trim() ?? ""
+  if (q.length > SEARCH_MAX_LENGTH) {
+    throw new RequestApiError("Search text must be 200 characters or fewer.", null)
+  }
+  if (q) {
+    params.set("q", q)
+  }
+  if (query.category) {
+    params.set("category", query.category)
+  }
+  if (query.status) {
+    params.set("status", query.status)
+  }
+  params.set("limit", String(query.limit ?? REQUEST_PAGE_SIZE))
+  params.set("offset", String(query.offset ?? 0))
+
+  let response: Response
+  try {
+    const queryString = params.toString()
+    response = await fetch(
+      `${apiBaseUrl()}/api/requests${queryString ? `?${queryString}` : ""}`,
+      {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        signal,
+      },
+    )
+  } catch (error) {
+    if (isAbortError(error)) {
+      throw error
+    }
+    throw new RequestApiError(
+      "The request list could not be loaded. Check that the API is running, then try again.",
+      null,
+    )
+  }
+
+  if (!response.ok) {
+    throw new RequestApiError(
+      `The request list could not be loaded (HTTP ${response.status}).`,
+      response.status,
+    )
+  }
+
+  const parsed = await readJson(response)
+  if (!isRequestListResponse(parsed)) {
+    throw new RequestApiError(
+      "The request list response could not be read.",
+      response.status,
+    )
+  }
+  return parsed
+}
+
+export async function getRequest(
+  id: number,
+  signal?: AbortSignal,
+): Promise<StoredRequest> {
+  if (!Number.isInteger(id) || id < 1) {
+    throw new RequestApiError("Request not found", 404)
+  }
+
+  let response: Response
+  try {
+    response = await fetch(`${apiBaseUrl()}/api/requests/${id}`, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      signal,
+    })
+  } catch (error) {
+    if (isAbortError(error)) {
+      throw error
+    }
+    throw new RequestApiError(
+      "This request could not be loaded. Check that the API is running, then try again.",
+      null,
+    )
+  }
+
+  if (response.status === 404) {
+    throw new RequestApiError("Request not found", 404)
+  }
+  if (!response.ok) {
+    throw new RequestApiError(
+      `This request could not be loaded (HTTP ${response.status}).`,
+      response.status,
+    )
+  }
+
+  const parsed = await readJson(response)
+  if (!isStoredRequest(parsed)) {
+    throw new RequestApiError("The request response could not be read.", response.status)
   }
   return parsed
 }

@@ -15,9 +15,9 @@ export function DashboardPage() {
           Dashboard
         </h1>
         <p className="max-w-2xl text-sm text-muted-foreground">
-          Home for the April 2027 university demo. Create Request can store
-          one fictional inquiry. Listing, assignment, follow-up, and reporting
-          are not implemented.
+          Home for the April 2027 university demo. Requests lists fictional
+          inquiries, and Create Request stores a new one. Assignment,
+          follow-up, and reporting are not implemented.
         </p>
       </div>
       <div className="grid gap-4 lg:grid-cols-2">
@@ -32,7 +32,8 @@ export function DashboardPage() {
           </CardHeader>
           <CardContent>
             <ul className="flex list-disc flex-col gap-2 pl-4 text-sm text-muted-foreground">
-              <li>Responsive shell with navigation, including Create Request</li>
+              <li>Request list, search, filters, and a read-only request page</li>
+              <li>Create Request for one fictional inquiry</li>
               <li>FastAPI health endpoint and SQLite connectivity check</li>
               <li>Fictional labels only — no university records</li>
             </ul>

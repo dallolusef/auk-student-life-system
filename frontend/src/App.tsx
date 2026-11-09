@@ -1,4 +1,4 @@
-import { ChartColumnIcon, FileTextIcon, InboxIcon } from "lucide-react"
+import { ChartColumnIcon, FileTextIcon } from "lucide-react"
 import { Route, Routes } from "react-router-dom"
 
 import { AppShell } from "@/components/app-shell"
@@ -6,6 +6,8 @@ import { HealthProvider } from "@/components/health-context"
 import { PlaceholderPage } from "@/components/placeholder-page"
 import { CreateRequestPage } from "@/pages/create-request-page"
 import { DashboardPage } from "@/pages/dashboard-page"
+import { RequestDetailPage } from "@/pages/request-detail-page"
+import { RequestsListPage } from "@/pages/requests-list-page"
 import { SettingsPage } from "@/pages/settings-page"
 
 export default function App() {
@@ -14,17 +16,9 @@ export default function App() {
       <AppShell>
         <Routes>
           <Route path="/" element={<DashboardPage />} />
-          <Route
-            path="/requests"
-            element={
-              <PlaceholderPage
-                title="Requests"
-                icon={<InboxIcon />}
-                description="The request list is not in this phase. Use Create Request to record a fictional inquiry. Assignment and follow-up are still deferred."
-              />
-            }
-          />
+          <Route path="/requests" element={<RequestsListPage />} />
           <Route path="/requests/new" element={<CreateRequestPage />} />
+          <Route path="/requests/:id" element={<RequestDetailPage />} />
           <Route
             path="/reports"
             element={

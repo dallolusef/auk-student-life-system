@@ -44,10 +44,12 @@ export function requestCalls(fetchMock: { mock: { calls: unknown[][] } }) {
   return fetchMock.mock.calls.filter((call) => String(call[0]).includes("/api/requests"))
 }
 
-export function renderApp(path: string) {
+export function renderApp(
+  entry: string | { pathname: string; search?: string; state?: unknown } = "/",
+) {
   return render(
     <TooltipProvider>
-      <MemoryRouter initialEntries={[path]}>
+      <MemoryRouter initialEntries={[entry]}>
         <App />
       </MemoryRouter>
     </TooltipProvider>,

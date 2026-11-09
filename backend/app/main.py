@@ -1,17 +1,20 @@
-"""FastAPI application for Milestone 0, Phase A.
+"""FastAPI application for Milestone 0.
 
-The only route is ``GET /api/health``. There is no authentication and there
-are no request or ticket resources.
+``GET /api/health`` reports process and SQLite status. ``/api/requests``
+creates, lists, and fetches student requests. There is no authentication
+and no status transition.
 """
 
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from typing import Literal
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import APP_NAME, APP_VERSION, get_cors_origins
 from app.database import check_database, init_db
+from app.requests import router as requests_router
 from app.schemas import DatabaseHealth, HealthResponse
 
 
@@ -27,9 +30,11 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=get_cors_origins(),
     allow_credentials=True,
-    allow_methods=["GET", "OPTIONS"],
+    allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
+
+app.include_router(requests_router)
 
 
 @app.get("/api/health", response_model=HealthResponse)

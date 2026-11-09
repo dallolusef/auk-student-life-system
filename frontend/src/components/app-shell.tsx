@@ -5,6 +5,7 @@ import {
   InboxIcon,
   LayoutDashboardIcon,
   SettingsIcon,
+  SquarePenIcon,
 } from "lucide-react"
 
 import { HealthBadge } from "@/components/health-status"
@@ -35,13 +36,14 @@ const NAV_ITEMS: {
 }[] = [
   { to: "/", label: "Dashboard", icon: LayoutDashboardIcon },
   { to: "/requests", label: "Requests", icon: InboxIcon },
+  { to: "/requests/new", label: "Create Request", icon: SquarePenIcon },
   { to: "/reports", label: "Reports", icon: ChartColumnIcon },
   { to: "/settings", label: "Settings", icon: SettingsIcon },
 ]
 
 function isCurrent(pathname: string, to: string): boolean {
-  if (to === "/") {
-    return pathname === "/"
+  if (to === "/" || to === "/requests") {
+    return pathname === to
   }
   return pathname === to || pathname.startsWith(`${to}/`)
 }
@@ -62,7 +64,7 @@ function AppSidebar() {
               <div className="grid flex-1 text-left text-sm leading-tight">
                 <span className="truncate font-medium">AUK Student Life</span>
                 <span className="truncate text-xs text-muted-foreground">
-                  Foundation prototype
+                  Local prototype
                 </span>
               </div>
             </SidebarMenuButton>
@@ -93,7 +95,7 @@ function AppSidebar() {
       </SidebarContent>
       <SidebarFooter>
         <div className="px-2 group-data-[collapsible=icon]:hidden">
-          <Badge variant="outline">Phase A</Badge>
+          <Badge variant="outline">Phase B2</Badge>
         </div>
       </SidebarFooter>
       <SidebarRail />
@@ -114,7 +116,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               AUK Student Life Request &amp; Follow-Up System
             </p>
             <p className="truncate text-xs text-muted-foreground">
-              Milestone 0 · placeholder navigation
+              Milestone 0 · local prototype
             </p>
           </div>
           <HealthBadge />

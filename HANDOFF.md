@@ -1,6 +1,109 @@
 # Handoff — Milestone 0
 
-Phase C1 is the latest slice: assignment, one clarification note, status changes, and activity history on the API. Phase B3, Phase B2, Phase B1, and Phase A evidence are kept below. Verification for every phase was done on **Linux**, not macOS.
+Phase C2 is the latest slice: the request page calls the Phase C1 assignment, note, and status routes, and the list shows the assignee. Phase C1, Phase B3, Phase B2, Phase B1, and Phase A evidence are kept below. Verification for every phase was done on **Linux**, not macOS.
+
+## Phase C2 — request management screen
+
+Date: 22 November 2026. Branch: `feature/m0-phase-c2-request-management-ui`, created from `bf99c975d7e7744294951240bc6cb5de1661082a` (`origin/main`, merge of PR #5). Verification environment: **Linux** 6.12.113+ x86_64, Python 3.12.3, Node.js v22.23.4, npm 10.9.9. Not run on macOS.
+
+Phase C2 puts assignment, status, one internal note, and activity history on the existing request page, and adds an **Assigned To** column on the list. It does not change `backend/`. It does not authenticate. The note is not hidden from the API.
+
+### What is done
+
+- `frontend/src/lib/requests.ts` is the only place that calls `PATCH /api/requests/{id}/assignment`, `PATCH /api/requests/{id}/note`, `PATCH /api/requests/{id}/status`, and `GET /api/requests/{id}/activity`. Assignee names and statuses are the existing constants, extended with `REQUEST_ASSIGNEES`. Responses are checked the same way as the older request reads. A 422 body becomes a short message. Network failures and HTTP 404 are separate errors.
+- `/requests/:id` keeps its layout and adds **Request Management** and **Activity History**. Each control has a label, a Save button, a disabled pending label, and an `aria-live` message. Assigning an unassigned New request shows **In Progress** from the PATCH response. Reassignment does not change that status. The note counter is `length / 2000`, and a longer value is not sent. **Clear note** saves `null`. An unsaved note stays put when another save returns or when a save fails.
+- Activity is oldest first, with a readable description, previous and new values when present, and the same UTC timestamp as the rest of the page. `demo-system` is shown as **Recorded by demo system**. The note text is not in the list. One activity GET follows each successful save. The request object comes from the PATCH body.
+- `/requests` adds **Assigned To**. Null is **Unassigned**. Search, category, status, paging, and row navigation are unchanged. There is no assignee filter.
+- The sidebar badge says **Phase C2**. No new npm package.
+
+### Verification evidence
+
+Commands were run from this Linux machine.
+
+`cd frontend && npm ci && npm run test -- --run`
+
+`npm ci` added 346 packages and reported 4 moderate vulnerabilities.
+
+```text
+Test Files  5 passed (5)
+     Tests  55 passed (55)
+  Duration  4.67s
+```
+
+The previous 35 frontend tests still pass. The 20 new tests cover the assignee options, a loaded assignment, assignment, reassignment, the automatic In Progress status, clearing an assignee, status updates, note save and clear, the 2000-character counter and blocked save, activity text, an empty activity list, an activity retry, 422, network, and 404 failures that keep the note, a second click while a save is pending, and the list assignee column.
+
+`cd frontend && npm run lint` exited 0. oxlint reported the same five pre-existing warnings (`badge.tsx`, `button.tsx`, `use-mobile.ts`, `health-context.tsx`, `sidebar.tsx`). No new warning, and no error.
+
+`cd frontend && npm run build` exited 0. `tsc -b` passed. Vite 8.3.6 transformed 2399 modules and built in 355ms. The JS chunk is 532.02 kB (gzip 168.73 kB). Vite warned that the chunk is over 500 kB. The CSS chunk is 73.04 kB.
+
+`cd backend && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && .venv/bin/python -m pytest`
+
+`python3 -m venv` needed the `python3.12-venv` apt package on this machine. After that, pip installed the pinned requirements and pytest reported:
+
+```text
+........................................................................ [ 63%]
+..........................................                               [100%]
+114 passed in 2.45s
+```
+
+That is the Phase C1 suite, unchanged. `git diff --stat origin/main -- backend` has no output.
+
+Uvicorn was started with `.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000` against a new `backend/data/auk_student_life.db`. `npm run dev` served http://127.0.0.1:5173/. Three fictional requests were created through `POST /api/requests`. Request 2 was assigned to Hessa, which returned `In Progress`, given a trimmed note, reassigned to Nouriah without a status change, then set to `Awaiting Student Response`. Request 3 was assigned to Fay. Request 1 stayed unassigned. `GET /api/requests/2/activity` returned five rows, oldest first, actor `demo-system`, and did not contain the note. The list through the Vite proxy showed Fay, Nouriah, and null.
+
+Headless Chrome on Linux opened `/requests/2` and `/requests`. The management card showed Nouriah, Awaiting Student Response, the note, `51 / 2000`, and the access hint. The activity card showed the five descriptions and **Recorded by demo system**, and not the raw actor string or the note. The desktop table had an **Assigned To** column with Fay, Nouriah, and Unassigned. At 390px the same values were on the cards. A further click on request 1 chose Mohammed and **Save assignment**. The API then returned `assigned_to` `Mohammed` and `status` `In Progress`, and the page showed the success text plus the new activity rows. Screenshots:
+
+- `/opt/cursor/artifacts/c2-request-management.png`
+- `/opt/cursor/artifacts/c2-activity-history.png`
+- `/opt/cursor/artifacts/c2-requests-list.png`
+- `/opt/cursor/artifacts/c2-requests-list-mobile.png`
+
+Those three rows are in the gitignored SQLite file only.
+
+### How to test this on macOS
+
+These steps were not run on a Mac. They match the Linux check.
+
+1. Install Python 3.12 and Node.js 22 with Homebrew, as in `README.md`, and put them on `PATH`.
+2. From the repository root, in terminal 1:
+
+```bash
+cd backend
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+3. In terminal 2:
+
+```bash
+cd frontend
+npm ci
+npm run dev
+```
+
+4. Open http://127.0.0.1:5173/requests/new and submit two fictional requests. Do not use a real name, ID, or contact.
+5. Open http://127.0.0.1:5173/requests. Confirm **Assigned To** says **Unassigned**, then search, filter, and page as before.
+6. Open the first row. Choose **Hessa**, then **Save assignment**. Confirm the status becomes **In Progress** without leaving the page, and that **Activity History** shows the assignment and the status change, labeled **Recorded by demo system**.
+7. Choose **Nouriah** and save. Confirm the status stays **In Progress** and the history says **Reassigned from Hessa to Nouriah**.
+8. Type a short note, confirm the counter, and **Save note**. Confirm the history does not show that sentence. Set the status to **Resolved** and confirm the note is still in the textarea.
+9. **Clear note**, then try a note of more than 2000 characters and confirm **Save note** does not send it.
+10. Stop uvicorn and save again. Confirm the error appears and the textarea is unchanged. `/requests/99999` shows **Request not found**.
+
+### Known limitations
+
+- Verified on Linux only. The macOS steps above were not executed here.
+- The note, assignment, and status routes are still open to any caller. The on-screen hint is not access control, and the list's choice to omit the note is not either.
+- oxlint still exits 0 with the five Phase A warnings. `npm ci` reported 4 moderate vulnerabilities.
+- The production JS chunk is 532.02 kB, over Vite's 500 kB warning.
+- No pull request was opened. `main` was not updated. `backend/` was not modified.
+
+### Next steps (not started)
+
+Follow-ups, reports, and authentication. Role checks belong on the server, including inside `apply_request_filters` and in front of these PATCH routes, before any deployment.
+
+
 
 ## Phase C1 — request assignment, notes, status, and activity
 

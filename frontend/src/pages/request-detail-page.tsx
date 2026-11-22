@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { Link, useLocation, useParams } from "react-router-dom"
 import { ArrowLeftIcon, FileQuestionIcon } from "lucide-react"
 
@@ -13,13 +13,39 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "@/components/ui/empty"
-import { Spinner } from "@/components/ui/spinner"
 import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
+import { Spinner } from "@/components/ui/spinner"
+import { Textarea } from "@/components/ui/textarea"
+import {
+  CLARIFICATION_NOTE_MAX_LENGTH,
+  REQUEST_ASSIGNEES,
+  REQUEST_STATUSES,
   RequestApiError,
+  UNASSIGNED_ASSIGNEE_VALUE,
+  activityActorLabel,
+  describeActivityEvent,
+  formatAssignee,
   formatRequestTimestamp,
+  getActivity,
   getRequest,
   isAbortError,
+  isRequestAssignee,
+  isRequestStatus,
+  noteExceedsLimit,
   parseRequestId,
+  updateAssignment,
+  updateNote,
+  updateStatus,
+  type ActivityResponse,
+  type RequestAssignee,
+  type RequestStatus,
   type StoredRequest,
 } from "@/lib/requests"
 
@@ -136,7 +162,9 @@ export function RequestDetailPage() {
         </div>
       ) : null}
 
-      {view.status === "ready" ? <RequestRecord request={view.request} /> : null}
+      {view.status === "ready" ? (
+        <RequestRecord key={view.request.id} request={view.request} />
+      ) : null}
     </section>
   )
 }
@@ -155,7 +183,173 @@ function listPathFromState(state: unknown): string {
   return `/requests${search}`
 }
 
-function RequestRecord({ request }: { request: StoredRequest }) {
+type Feedback = { tone: "success" | "error"; text: string } | null
+
+type ActivityView =
+  | { status: "loading" }
+  | { status: "ready"; data: ActivityResponse }
+  | { status: "error"; message: string }
+
+const ASSIGNEE_ITEMS = [
+  { label: "Unassigned", value: UNASSIGNED_ASSIGNEE_VALUE },
+  ...REQUEST_ASSIGNEES.map((name) => ({ label: name, value: name })),
+]
+
+const STATUS_ITEMS = REQUEST_STATUSES.map((status) => ({
+  label: status,
+  value: status,
+}))
+
+function assigneeFromSelect(value: string): RequestAssignee | null {
+  return isRequestAssignee(value) ? value : null
+}
+
+function assignmentSuccess(
+  previous: RequestAssignee | null,
+  next: RequestAssignee | null,
+): string {
+  if (next == null) {
+    return "Assignment cleared."
+  }
+  if (previous != null && previous !== next) {
+    return `Reassigned to ${next}.`
+  }
+  return `Assigned to ${next}.`
+}
+
+function messageFromUnknown(error: unknown): string {
+  if (error instanceof RequestApiError) {
+    return error.message
+  }
+  return "The change could not be sent. Check that the API is running, then try again."
+}
+
+function RequestRecord({ request: initialRequest }: { request: StoredRequest }) {
+  const [request, setRequest] = useState(initialRequest)
+  const [assigneeValue, setAssigneeValue] = useState(
+    initialRequest.assigned_to ?? UNASSIGNED_ASSIGNEE_VALUE,
+  )
+  const [statusValue, setStatusValue] = useState<RequestStatus>(initialRequest.status)
+  const [note, setNote] = useState(initialRequest.clarification_note ?? "")
+  const [assignmentSaving, setAssignmentSaving] = useState(false)
+  const [statusSaving, setStatusSaving] = useState(false)
+  const [noteAction, setNoteAction] = useState<"save" | "clear" | null>(null)
+  const [assignmentFeedback, setAssignmentFeedback] = useState<Feedback>(null)
+  const [statusFeedback, setStatusFeedback] = useState<Feedback>(null)
+  const [noteFeedback, setNoteFeedback] = useState<Feedback>(null)
+  const [activityVersion, setActivityVersion] = useState(0)
+  const assignmentLock = useRef(false)
+  const statusLock = useRef(false)
+  const noteLock = useRef(false)
+
+  async function saveAssignment() {
+    if (assignmentLock.current) {
+      return
+    }
+    assignmentLock.current = true
+    setAssignmentSaving(true)
+    setAssignmentFeedback(null)
+    const previousStatus = request.status
+    const previousAssignee = request.assigned_to
+    try {
+      const updated = await updateAssignment(request.id, assigneeFromSelect(assigneeValue))
+      setRequest(updated)
+      setAssigneeValue(updated.assigned_to ?? UNASSIGNED_ASSIGNEE_VALUE)
+      setStatusValue((current) => (current === previousStatus ? updated.status : current))
+      setAssignmentFeedback({
+        tone: "success",
+        text: assignmentSuccess(previousAssignee, updated.assigned_to),
+      })
+      setActivityVersion((version) => version + 1)
+    } catch (error: unknown) {
+      setAssignmentFeedback({ tone: "error", text: messageFromUnknown(error) })
+    } finally {
+      assignmentLock.current = false
+      setAssignmentSaving(false)
+    }
+  }
+
+  async function saveStatus() {
+    if (statusLock.current || !isRequestStatus(statusValue)) {
+      return
+    }
+    statusLock.current = true
+    setStatusSaving(true)
+    setStatusFeedback(null)
+    const previousAssignee = request.assigned_to
+    try {
+      const updated = await updateStatus(request.id, statusValue)
+      setRequest(updated)
+      setStatusValue(updated.status)
+      setAssigneeValue((current) =>
+        assigneeFromSelect(current) === previousAssignee
+          ? (updated.assigned_to ?? UNASSIGNED_ASSIGNEE_VALUE)
+          : current,
+      )
+      setStatusFeedback({ tone: "success", text: `Status updated to ${updated.status}.` })
+      setActivityVersion((version) => version + 1)
+    } catch (error: unknown) {
+      setStatusFeedback({ tone: "error", text: messageFromUnknown(error) })
+    } finally {
+      statusLock.current = false
+      setStatusSaving(false)
+    }
+  }
+
+  async function saveNote() {
+    if (noteLock.current) {
+      return
+    }
+    if (noteExceedsLimit(note)) {
+      setNoteFeedback({
+        tone: "error",
+        text: "Internal clarification note must be 2000 characters or fewer.",
+      })
+      return
+    }
+    noteLock.current = true
+    setNoteAction("save")
+    setNoteFeedback(null)
+    try {
+      const updated = await updateNote(request.id, note)
+      setRequest(updated)
+      setNote(updated.clarification_note ?? "")
+      setNoteFeedback({
+        tone: "success",
+        text: updated.clarification_note == null ? "Note cleared." : "Note saved.",
+      })
+      setActivityVersion((version) => version + 1)
+    } catch (error: unknown) {
+      setNoteFeedback({ tone: "error", text: messageFromUnknown(error) })
+    } finally {
+      noteLock.current = false
+      setNoteAction(null)
+    }
+  }
+
+  async function clearNote() {
+    if (noteLock.current) {
+      return
+    }
+    noteLock.current = true
+    setNoteAction("clear")
+    setNoteFeedback(null)
+    try {
+      const updated = await updateNote(request.id, null)
+      setRequest(updated)
+      setNote("")
+      setNoteFeedback({ tone: "success", text: "Note cleared." })
+      setActivityVersion((version) => version + 1)
+    } catch (error: unknown) {
+      setNoteFeedback({ tone: "error", text: messageFromUnknown(error) })
+    } finally {
+      noteLock.current = false
+      setNoteAction(null)
+    }
+  }
+
+  const noteOverLimit = noteExceedsLimit(note)
+
   return (
     <div className="flex flex-col gap-6">
       <div className="flex flex-col gap-2">
@@ -195,6 +389,7 @@ function RequestRecord({ request }: { request: StoredRequest }) {
               </dd>
             </div>
             <Field label="Category" value={request.category} />
+            <Field label="Assigned To" value={formatAssignee(request.assigned_to)} />
             <Field label="Student name" value={request.student_name} />
             <Field label="Student ID" value={request.student_id} mono />
             <Field label="Student contact" value={request.student_contact} />
@@ -203,7 +398,316 @@ function RequestRecord({ request }: { request: StoredRequest }) {
           </dl>
         </CardContent>
       </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>
+            <h2
+              id="request-management-heading"
+              className="text-base leading-snug font-medium"
+            >
+              Request Management
+            </h2>
+          </CardTitle>
+        </CardHeader>
+        <CardContent>
+          <div className="flex flex-col gap-6" aria-labelledby="request-management-heading">
+            <p className="text-sm text-muted-foreground">
+              Each change is saved on its own. Assigning an unassigned New request
+              sets the status to In Progress.
+            </p>
+
+            <form
+              className="flex flex-col gap-3"
+              aria-busy={assignmentSaving}
+              onSubmit={(event) => {
+                event.preventDefault()
+                void saveAssignment()
+              }}
+            >
+              <ManagementSelect
+                id="request-assignee"
+                label="Assigned To"
+                value={assigneeValue}
+                items={ASSIGNEE_ITEMS}
+                disabled={assignmentSaving}
+                onChange={setAssigneeValue}
+              />
+              <div>
+                <Button type="submit" disabled={assignmentSaving}>
+                  {assignmentSaving ? "Saving assignment…" : "Save assignment"}
+                </Button>
+              </div>
+              <FeedbackLine feedback={assignmentFeedback} />
+            </form>
+
+            <form
+              className="flex flex-col gap-3"
+              aria-busy={statusSaving}
+              onSubmit={(event) => {
+                event.preventDefault()
+                void saveStatus()
+              }}
+            >
+              <ManagementSelect
+                id="request-status-update"
+                label="Request Status"
+                value={statusValue}
+                items={STATUS_ITEMS}
+                disabled={statusSaving}
+                onChange={(next) => {
+                  if (isRequestStatus(next)) {
+                    setStatusValue(next)
+                  }
+                }}
+              />
+              <div>
+                <Button type="submit" disabled={statusSaving}>
+                  {statusSaving ? "Saving status…" : "Save status"}
+                </Button>
+              </div>
+              <FeedbackLine feedback={statusFeedback} />
+            </form>
+
+            <form
+              className="flex flex-col gap-3"
+              aria-busy={noteAction !== null}
+              onSubmit={(event) => {
+                event.preventDefault()
+                void saveNote()
+              }}
+            >
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="request-note" className="text-sm font-medium">
+                  Internal Clarification Note
+                </label>
+                <Textarea
+                  id="request-note"
+                  name="clarification_note"
+                  value={note}
+                  rows={5}
+                  disabled={noteAction !== null}
+                  autoComplete="off"
+                  aria-invalid={noteOverLimit || noteFeedback?.tone === "error" ? true : undefined}
+                  aria-describedby="request-note-help request-note-count"
+                  onChange={(event) => {
+                    setNote(event.target.value)
+                    setNoteFeedback(null)
+                  }}
+                />
+                <p id="request-note-help" className="text-sm text-muted-foreground">
+                  Optional. Maximum 2000 characters. Intended for Student Life
+                  employees. Not access-controlled in this demo.
+                </p>
+                <p
+                  id="request-note-count"
+                  className={
+                    noteOverLimit ? "text-sm text-destructive" : "text-sm text-muted-foreground"
+                  }
+                >
+                  {note.length} / {CLARIFICATION_NOTE_MAX_LENGTH}
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Button type="submit" disabled={noteAction !== null || noteOverLimit}>
+                  {noteAction === "save" ? "Saving note…" : "Save note"}
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={noteAction !== null}
+                  onClick={() => {
+                    void clearNote()
+                  }}
+                >
+                  {noteAction === "clear" ? "Saving note…" : "Clear note"}
+                </Button>
+              </div>
+              {noteOverLimit ? (
+                <p role="alert" className="text-sm text-destructive">
+                  Internal clarification note must be 2000 characters or fewer.
+                </p>
+              ) : (
+                <FeedbackLine feedback={noteFeedback} />
+              )}
+            </form>
+          </div>
+        </CardContent>
+      </Card>
+
+      <ActivityHistory requestId={request.id} version={activityVersion} />
     </div>
+  )
+}
+
+function ManagementSelect({
+  id,
+  label,
+  value,
+  items,
+  disabled,
+  onChange,
+}: {
+  id: string
+  label: string
+  value: string
+  items: { label: string; value: string }[]
+  disabled: boolean
+  onChange: (value: string) => void
+}) {
+  return (
+    <div className="flex min-w-0 flex-col gap-1.5">
+      <label htmlFor={id} className="text-sm font-medium">
+        {label}
+      </label>
+      <Select
+        items={items}
+        value={value}
+        disabled={disabled}
+        onValueChange={(next) => {
+          if (typeof next === "string") {
+            onChange(next)
+          }
+        }}
+      >
+        <SelectTrigger id={id} className="w-full" disabled={disabled}>
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent alignItemWithTrigger={false}>
+          <SelectGroup>
+            {items.map((item) => (
+              <SelectItem key={item.value} value={item.value}>
+                {item.label}
+              </SelectItem>
+            ))}
+          </SelectGroup>
+        </SelectContent>
+      </Select>
+    </div>
+  )
+}
+
+function FeedbackLine({ feedback }: { feedback: Feedback }) {
+  if (!feedback) {
+    return <p className="sr-only" aria-live="polite" />
+  }
+  const isError = feedback.tone === "error"
+  return (
+    <p
+      role={isError ? "alert" : "status"}
+      aria-live={isError ? "assertive" : "polite"}
+      className={isError ? "text-sm text-destructive" : "text-sm text-muted-foreground"}
+    >
+      {feedback.text}
+    </p>
+  )
+}
+
+function ActivityHistory({ requestId, version }: { requestId: number; version: number }) {
+  const [reload, setReload] = useState(0)
+  const [loaded, setLoaded] = useState<{
+    requestId: number
+    version: number
+    reload: number
+    view: Exclude<ActivityView, { status: "loading" }>
+  } | null>(null)
+  const view: ActivityView =
+    loaded?.requestId === requestId && loaded.version === version && loaded.reload === reload
+      ? loaded.view
+      : { status: "loading" }
+
+  useEffect(() => {
+    const controller = new AbortController()
+    let active = true
+    getActivity(requestId, controller.signal)
+      .then((data) => {
+        if (active) {
+          setLoaded({ requestId, version, reload, view: { status: "ready", data } })
+        }
+      })
+      .catch((error: unknown) => {
+        if (!active || isAbortError(error)) {
+          return
+        }
+        const message =
+          error instanceof RequestApiError
+            ? error.message
+            : "Activity could not be loaded. Check that the API is running, then try again."
+        setLoaded({ requestId, version, reload, view: { status: "error", message } })
+      })
+    return () => {
+      active = false
+      controller.abort()
+    }
+  }, [requestId, version, reload])
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>
+          <h2 id="activity-history-heading" className="text-base leading-snug font-medium">
+            Activity History
+          </h2>
+        </CardTitle>
+      </CardHeader>
+      <CardContent>
+        <div data-testid="activity-history" aria-labelledby="activity-history-heading">
+          {view.status === "loading" ? (
+            <div className="flex items-center gap-2 text-sm text-muted-foreground">
+              <Spinner aria-hidden="true" />
+              <p>Loading activity</p>
+            </div>
+          ) : null}
+
+          {view.status === "error" ? (
+            <Alert variant="destructive">
+              <AlertTitle>Activity unavailable</AlertTitle>
+              <AlertDescription>
+                <p>{view.message}</p>
+                <div className="mt-3">
+                  <Button type="button" variant="outline" onClick={() => setReload((current) => current + 1)}>
+                    Retry activity
+                  </Button>
+                </div>
+              </AlertDescription>
+            </Alert>
+          ) : null}
+
+          {view.status === "ready" && view.data.items.length === 0 ? (
+            <p className="text-sm text-muted-foreground">No activity recorded for this request.</p>
+          ) : null}
+
+          {view.status === "ready" && view.data.items.length > 0 ? (
+            <ol aria-label="Activity history" className="flex flex-col gap-4">
+              {view.data.items.map((event) => {
+                const actor = activityActorLabel(event.actor)
+                return (
+                  <li key={event.id} className="flex flex-col gap-1 border-b pb-4 last:border-b-0">
+                    <p className="text-sm font-medium">{describeActivityEvent(event)}</p>
+                    {event.previous_value != null ? (
+                      <p className="text-sm">
+                        <span className="text-muted-foreground">Previous value: </span>
+                        {event.previous_value}
+                      </p>
+                    ) : null}
+                    {event.new_value != null ? (
+                      <p className="text-sm">
+                        <span className="text-muted-foreground">New value: </span>
+                        {event.new_value}
+                      </p>
+                    ) : null}
+                    <p className="text-sm text-muted-foreground">
+                      <time dateTime={event.created_at}>{formatRequestTimestamp(event.created_at)}</time>
+                    </p>
+                    {actor ? <p className="text-xs text-muted-foreground">{actor}</p> : null}
+                  </li>
+                )
+              })}
+            </ol>
+          ) : null}
+        </div>
+      </CardContent>
+    </Card>
   )
 }
 

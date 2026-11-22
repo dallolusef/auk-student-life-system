@@ -98,7 +98,7 @@ function AppSidebar() {
       </SidebarContent>
       <SidebarFooter>
         <div className="px-2 group-data-[collapsible=icon]:hidden">
-          <Badge variant="outline">Phase B3</Badge>
+          <Badge variant="outline">Phase C2</Badge>
         </div>
       </SidebarFooter>
       <SidebarRail />

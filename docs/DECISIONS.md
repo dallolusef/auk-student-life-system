@@ -198,3 +198,25 @@ Note edits are not recorded. There is no note event type, so the activity payloa
 ### These routes are not protected
 
 The PATCH routes and the activity route are demo-only. Nothing checks who the caller is. Staff-only access is not enforced. Before any deployment, Microsoft Entra ID sign-in and server-side role checks have to sit in front of assignment, the note, status changes, and activity. The browser cannot be the place that rule lives. The demo assignee strings must not be turned into a stand-in for those accounts.
+
+## Phase C2 — request management screen
+
+### Where the request lives after a save
+
+The detail page keeps one `StoredRequest` in React state, filled by the first `GET /api/requests/{id}`. Assignment, status, and note saves replace that object with the PATCH body. They do not call `GET /api/requests/{id}` again. The header badge, the details list, and a select that the user has not changed all read that object. A select the user has changed, and has not saved, is left alone when a different save returns. The status select is the exception only when it still matches the status from before the assignment save: assigning an unassigned `New` request then shows `In Progress` in the status select as well as on the badges.
+
+The note textarea is separate state. It is set from the loaded request, from a successful note save, and from a successful clear. An assignment or status response does not write it, even when that response includes `clarification_note`. A failed save does not write it either. The counter uses the raw textarea length. **Save note** is disabled above 2000 characters, and `updateNote` refuses to send a string that long. The value that is sent is trimmed, and a blank trimmed value is `null`, matching the API.
+
+### What gets fetched again
+
+Activity is its own request, `GET /api/requests/{id}/activity`. It loads when the record is shown, and once after each successful mutation. A failed mutation does not refresh it. The list is rendered in the order the API returns, which is oldest first. Descriptions are derived in the client from `event_type`, `previous_value`, and `new_value`: "Request created", "Assigned to Hessa", "Reassigned from Hessa to Nouriah", "Unassigned (was Fay)", and "Status changed from New to In Progress". Previous and new values are also shown as their own lines when they are non-null.
+
+### How `demo-system` is shown
+
+`actor` stays on the client type because the payload has it, and the runtime check requires a string. The screen never prints that string. When the value is `demo-system`, the row says "Recorded by demo system". Any other actor string is omitted. That line is a label for the demo process. It is not an employee name, and the assignee list is not a list of accounts.
+
+### The note is not hidden
+
+The textarea is the only place the screen shows `clarification_note`. Activity rows are not given the note, and the list page does not render it. That is a display choice. `RequestRead` still includes the note on create, list, and detail, and any caller who can reach the process can read and change it. The helper text on the field says it is intended for Student Life employees and that this demo does not control access. Do not describe that as a secure or staff-only note. Hiding it from students has to be a server rule once roles exist. The same limit applies to the list hiding contact and description.
+
+Assignee names and statuses are the constants `REQUEST_ASSIGNEES` and `REQUEST_STATUSES` in `frontend/src/lib/requests.ts`. The Unassigned option is a select value that maps to `null` and is not sent as a name. No new npm package was added. The screen uses the select, textarea, card, and button components already in `frontend/src/components/ui`.

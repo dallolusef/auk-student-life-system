@@ -6,6 +6,7 @@ from sqlalchemy import inspect, text
 
 from app.config import BACKEND_ROOT, get_database_url
 from app.database import check_database, get_db, init_db
+from app.migrate import SCHEMA_VERSION
 
 
 def test_default_database_url_is_under_backend(monkeypatch) -> None:
@@ -31,7 +32,7 @@ def test_init_db_creates_sqlite_file_and_requests_table(tmp_path, monkeypatch) -
 
     assert db_file.is_file()
     assert db_file.read_bytes().startswith(b"SQLite format 3")
-    assert inspect(bound).get_table_names() == ["requests"]
+    assert set(inspect(bound).get_table_names()) == {"requests", "request_events"}
     columns = {column["name"] for column in inspect(bound).get_columns("requests")}
     assert columns == {
         "id",
@@ -42,19 +43,24 @@ def test_init_db_creates_sqlite_file_and_requests_table(tmp_path, monkeypatch) -
         "subject",
         "description",
         "status",
+        "assigned_to",
+        "clarification_note",
         "created_at",
         "updated_at",
     }
     with bound.connect() as connection:
         assert connection.execute(text("SELECT 1")).scalar_one() == 1
-        assert connection.execute(text("PRAGMA user_version")).scalar_one() == 0
+        assert connection.execute(text("PRAGMA user_version")).scalar_one() == SCHEMA_VERSION
+    assert list(db_file.parent.glob("*.c1-premigration-*.db")) == []
 
 
 def test_init_db_is_idempotent(database_url: str) -> None:
     first = init_db(database_url)
     second = init_db(database_url)
-    assert inspect(first).get_table_names() == ["requests"]
-    assert inspect(second).get_table_names() == ["requests"]
+    assert set(inspect(first).get_table_names()) == {"requests", "request_events"}
+    assert set(inspect(second).get_table_names()) == {"requests", "request_events"}
+    with second.connect() as connection:
+        assert connection.execute(text("PRAGMA user_version")).scalar_one() == SCHEMA_VERSION
 
 
 def test_get_db_yields_a_working_session(database_url: str) -> None:

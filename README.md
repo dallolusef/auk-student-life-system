@@ -2,7 +2,7 @@
 
 University demo prototype (target April 2027) for recording unresolved student inquiries, assigning responsibility, tracking progress and follow-ups, and supporting management reporting.
 
-**Milestone 0.** Phase A is the local React shell, `GET /api/health`, and SQLite initialization. Phase B1 adds the `requests` table and the request API on that same SQLite file. Phase B2 adds the Create Request page. Phase B3 adds the request list, search, filters, and a read-only request page. The app does not assign requests, record follow-ups, change status after creation, or authenticate. All labels and sample records are fictional. There is no real university data and no deployment.
+**Milestone 0.** Phase A is the local React shell, `GET /api/health`, and SQLite initialization. Phase B1 adds the `requests` table and the request API on that same SQLite file. Phase B2 adds the Create Request page. Phase B3 adds the request list, search, filters, and a read-only request page. Phase C1 adds assignment, one clarification note, status changes, and an activity history on the API. The screens do not call those mutation routes yet. The app does not record follow-ups, authenticate, or enforce roles. All labels and sample records are fictional. There is no real university data and no deployment.
 
 Verification for this phase was done on **Linux** (Ubuntu, Python 3.12.3, Node.js v22.23.4, npm 10.9.9). The commands below are the macOS Apple Silicon startup path. They were not run on a Mac.
 
@@ -162,7 +162,7 @@ Surrounding whitespace is removed from every text field before the value is chec
 - `General Student Life Inquiries`
 - `Other Requests`
 
-`status` is one of `New`, `Pending`, `In Progress`, `Awaiting Student Response`, or `Resolved`. Phase B1 only writes `New`. There is no update or transition endpoint.
+`status` is one of `New`, `Pending`, `In Progress`, `Awaiting Student Response`, or `Resolved`. `POST /api/requests` still writes `New` only. Phase C1 can change it afterward. See below.
 
 Maximum lengths, after trimming:
 
@@ -193,6 +193,95 @@ This is the HTTP 201 body from a fictional create on the Linux verification run:
 }
 ```
 
+Phase C1 adds `assigned_to` and `clarification_note` to every request object. Both are `null` on create. A current create also includes those two keys.
+
+## Request management API (Phase C1)
+
+**These mutation routes are a local demo only.** There is no authentication. Staff-only access is not enforced. Any client that can reach the process can assign a request, change its status, read or edit the clarification note, and read the activity list. Do not deploy this API until sign-in (Microsoft Entra ID, when AUK IT approves it) and server-side role checks protect every one of these routes. The assignee names are temporary demo labels, not accounts.
+
+`POST /api/requests` still accepts exactly the six Phase B1 fields. `assigned_to`, `clarification_note`, `status`, and any other extra field are HTTP 422.
+
+Each PATCH body uses `extra='forbid'`. The required key must be present. A missing key or an unknown key is HTTP 422. An unknown request id is HTTP 404 with `{"detail":"Request not found"}`. One call commits in a single database transaction. Each PATCH returns the updated request.
+
+Demo assignees, matched exactly:
+
+- `Hessa`
+- `Fay`
+- `Zainah Zakarneh`
+- `Anas`
+- `Mohammed`
+- `Nouriah`
+
+Any other name, including a different case or surrounding spaces, is HTTP 422. `null` clears the assignee. Empty string does not.
+
+Assigning a request that is unassigned and `New` also sets the status to `In Progress`, updates `updated_at`, and records an assignment event and a status event. Reassigning keeps the current status and the note. Clearing the assignee keeps the status. No other status is changed automatically. Sending the assignee that is already stored, including `null` when the request is already unassigned, does not write an event and does not change `updated_at`.
+
+`clarification_note` is one optional internal staff note, at most 2000 characters after surrounding whitespace is removed. Empty and whitespace-only values are stored as `null`. A longer value is HTTP 422. The same stored text again does not change `updated_at`. Note edits are not written to the activity history, and the activity payload never contains the note text. The note is still part of the request object returned by create, list, and detail. That is acceptable only for this unauthenticated demo. `q` does not search the note.
+
+`status` may be set to any of the five approved values. There is no further transition rule. A note is not required, including for `Resolved`. An unknown value is HTTP 422. Sending the current status does not write an event and does not change `updated_at`.
+
+`GET /api/requests/{request_id}/activity` returns the full history, oldest first (`created_at`, then `id`):
+
+```json
+{"items": [], "total": 0}
+```
+
+There is no paging, and there is no update or delete route for events. `actor` is always `"demo-system"`. That string labels the demo process. It is not an authenticated user. A `created` event stores `previous_value` null and `new_value` `"New"`. Assignment events store the previous and new assignee, or null. Status events store the previous and new status.
+
+CORS allows `PATCH` as well as `GET`, `POST`, and `OPTIONS`.
+
+### Migration
+
+Startup still calls `init_db()`. `create_all` adds a missing table and does not add columns to `requests`. A small runner then, inside one transaction:
+
+- adds `assigned_to` and `clarification_note` only when `PRAGMA table_info` shows they are missing
+- creates `request_events` when that table is missing
+- inserts one `created` event for each request that does not already have one, using that request's `created_at`, actor `demo-system`, and `new_value` `"New"`
+- sets `PRAGMA user_version` to `1` when it is not already `1`
+
+It does not drop or rebuild `requests`. Running it again does not add columns, events, or another backup. Phase B1 used to set `user_version` back to `0` on every startup. That write is gone.
+
+Before changing a file that still has the pre-C1 shape, startup writes a sibling copy named `<stem>.c1-premigration-<UTC timestamp>.db` using SQLite's backup API. The original is not deleted. A fresh database and a database that already has the C1 columns are not copied. The copy is gitignored with the other `*.db` files.
+
+`ALTER TABLE` appends columns, so a migrated file lists the new columns after `updated_at`. A database created fresh lists them before the timestamps. The column names, declared types, and nullability match.
+
+### curl examples
+
+From a machine where the API is already running. Use fictional values only.
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/requests \
+  -H 'Content-Type: application/json' \
+  -d '{"student_name":"Fictional Student Three","student_id":"00033333","student_contact":"third.student@example.test","category":"Student Activities & Events","subject":"Question about a fictional club fair","description":"Fictional inquiry used to exercise assignment, a staff note, and status. No real student is involved."}'
+
+curl -s -X PATCH http://127.0.0.1:8000/api/requests/3/assignment \
+  -H 'Content-Type: application/json' \
+  -d '{"assigned_to":"Hessa"}'
+
+curl -s -X PATCH http://127.0.0.1:8000/api/requests/3/note \
+  -H 'Content-Type: application/json' \
+  -d '{"clarification_note":"  Fictional staff note about the club fair.  "}'
+
+curl -s -X PATCH http://127.0.0.1:8000/api/requests/3/status \
+  -H 'Content-Type: application/json' \
+  -d '{"status":"Awaiting Student Response"}'
+
+curl -s http://127.0.0.1:8000/api/requests/3/activity
+```
+
+On the Linux check, assigning `Hessa` to a new unassigned request returned `"status":"In Progress"` and `"assigned_to":"Hessa"`. The note route stored the trimmed sentence. The activity list contained `created`, `assignment_changed`, and `status_changed`, with `"actor":"demo-system"`, and did not contain the note text. The captured responses are in `HANDOFF.md`.
+
+### Manual check
+
+1. Start the backend as above.
+2. Create one fictional request with the POST example. Confirm `assigned_to` and `clarification_note` are null and `status` is `New`.
+3. Assign `Hessa`. Confirm the status is `In Progress` and `updated_at` changed.
+4. Assign `Fay`. Confirm the status did not change.
+5. Save a note, then set the status to `Resolved`. Confirm the note is still present and a note is not required.
+6. Open `/activity`. Confirm the note text is absent, `actor` is `demo-system`, and the rows are oldest first.
+7. Repeat the same status. Confirm `updated_at` is unchanged.
+8. To see the migration, point `DATABASE_URL` at a copy of a pre-C1 SQLite file and start the server once. The original rows remain, the new columns are null, each old row has one `created` event, `PRAGMA user_version` is `1`, and a `*.c1-premigration-*.db` file sits beside the database. Start the server again and confirm that file was not copied a second time.
+
 ## Configuration
 
 | Variable | Where | Default |
@@ -205,4 +294,4 @@ This is the HTTP 201 body from a fictional create on the Linux verification run:
 
 ## Scope
 
-Phase A is the shell, health endpoint, and SQLite initialization. Phase B1 is the request table and the three request endpoints above. Phase B2 is the Create Request page. Phase B3 is the request list, search, filters, and read-only detail page. Assignment, follow-ups, status changes, roles, and authentication are not in this phase. See `docs/DECISIONS.md` and `HANDOFF.md`.
+Phase A is the shell, health endpoint, and SQLite initialization. Phase B1 is the request table and the create, list, and detail endpoints. Phase B2 is the Create Request page. Phase B3 is the request list, search, filters, and read-only detail page. Phase C1 is the assignment, note, status, and activity API. Follow-ups, reports, roles, and authentication are not in this phase. The Phase C1 routes must be protected before any deployment. See `docs/DECISIONS.md` and `HANDOFF.md`.

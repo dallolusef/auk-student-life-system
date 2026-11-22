@@ -6,12 +6,15 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.models import (
+    CLARIFICATION_NOTE_MAX_LENGTH,
     DESCRIPTION_MAX_LENGTH,
     STUDENT_CONTACT_MAX_LENGTH,
     STUDENT_ID_MAX_LENGTH,
     STUDENT_NAME_MAX_LENGTH,
     SUBJECT_MAX_LENGTH,
+    RequestAssignee,
     RequestCategory,
+    RequestEventType,
     RequestStatus,
 )
 
@@ -35,8 +38,10 @@ class HealthResponse(BaseModel):
 class RequestCreate(BaseModel):
     """Fields a client may send when creating a request.
 
-    ``id``, ``status``, ``created_at``, and ``updated_at`` are server-owned.
-    Any extra field, including those four, is rejected.
+    ``id``, ``status``, ``assigned_to``, ``clarification_note``,
+    ``created_at``, and ``updated_at`` are server-owned. Any extra field,
+    including those, is rejected. The accepted body is still the six Phase B1
+    fields.
     """
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
@@ -88,8 +93,105 @@ class RequestRead(BaseModel):
     subject: str
     description: str
     status: RequestStatus
+    assigned_to: RequestAssignee | None = None
+    clarification_note: str | None = None
     created_at: datetime
     updated_at: datetime
+
+
+class RequestAssignmentUpdate(BaseModel):
+    """Body for ``PATCH /api/requests/{id}/assignment``.
+
+    ``assigned_to`` is required and may be null. Names are temporary demo
+    labels, matched exactly, and are not accounts.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    assigned_to: RequestAssignee | None = Field(
+        description="One approved demo assignee, or null to unassign."
+    )
+
+    @field_validator("assigned_to", mode="before")
+    @classmethod
+    def assigned_to_must_be_exact_name_or_null(cls, value: object) -> object:
+        if value is None or isinstance(value, RequestAssignee):
+            return value
+        if isinstance(value, str):
+            return value
+        raise ValueError("assigned_to must be one of the demo assignee names or null")
+
+
+class RequestNoteUpdate(BaseModel):
+    """Body for ``PATCH /api/requests/{id}/note``.
+
+    One internal staff note. Empty and whitespace-only values are stored as
+    null. The length limit applies after surrounding whitespace is removed.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    clarification_note: str | None = Field(
+        description="Internal staff note, or null to clear it. Maximum 2000 characters."
+    )
+
+    @field_validator("clarification_note", mode="before")
+    @classmethod
+    def normalize_clarification_note(cls, value: object) -> object:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("clarification_note must be a string or null")
+        trimmed = value.strip()
+        if not trimmed:
+            return None
+        if len(trimmed) > CLARIFICATION_NOTE_MAX_LENGTH:
+            raise ValueError(
+                "clarification_note must be at most "
+                f"{CLARIFICATION_NOTE_MAX_LENGTH} characters"
+            )
+        return trimmed
+
+
+class RequestStatusUpdate(BaseModel):
+    """Body for ``PATCH /api/requests/{id}/status``.
+
+    The value must be one of the five approved statuses, matched exactly.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: RequestStatus
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def status_must_be_exact_string(cls, value: object) -> object:
+        if isinstance(value, RequestStatus):
+            return value
+        if isinstance(value, str):
+            return value
+        raise ValueError("status must be one of the approved status values")
+
+
+class RequestEventRead(BaseModel):
+    """One activity row. Values never include clarification-note text."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    request_id: int
+    event_type: RequestEventType
+    previous_value: str | None = None
+    new_value: str | None = None
+    actor: str = Field(description="Demo label. Not an authenticated user id.")
+    created_at: datetime
+
+
+class RequestActivityResponse(BaseModel):
+    """Full activity history for one request, oldest first."""
+
+    items: list[RequestEventRead]
+    total: int = Field(description="Number of events for this request.")
 
 
 class RequestListResponse(BaseModel):

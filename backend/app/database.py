@@ -1,7 +1,9 @@
 """SQLAlchemy 2.x setup for the local SQLite database.
 
-``init_db`` creates the database file and runs ``create_all`` for every model
-registered on ``Base``. Phase B1 registers the ``requests`` table.
+``init_db`` creates the database file, runs ``create_all`` for missing tables,
+then runs the idempotent Phase C1 migration. ``create_all`` does not add
+columns to a table that already exists. The migration does that with
+``ALTER TABLE`` and does not drop ``requests``.
 """
 
 from __future__ import annotations
@@ -9,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Generator
 from pathlib import Path
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
@@ -18,6 +20,22 @@ from app.config import get_database_url
 
 class Base(DeclarativeBase):
     """Declarative base shared by every mapped table."""
+
+
+@event.listens_for(Engine, "connect")
+def _enable_sqlite_foreign_keys(dbapi_connection: object, _connection_record: object) -> None:
+    """Turn on SQLite foreign keys for activity rows.
+
+    SQLite leaves them off unless every connection asks. Other dialects are
+    left alone.
+    """
+    if not type(dbapi_connection).__module__.startswith("sqlite3"):
+        return
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute("PRAGMA foreign_keys=ON")
+    finally:
+        cursor.close()
 
 
 engine: Engine | None = None
@@ -47,19 +65,25 @@ def init_engine(url: str | None = None) -> Engine:
 
 
 def init_db(url: str | None = None) -> Engine:
-    """Create the SQLite file, if needed, and any declared tables.
+    """Create the SQLite file, missing tables, and any pending C1 columns.
 
     Importing the models registers them on ``Base`` before ``create_all``.
-    ``PRAGMA user_version`` stays 0. Phase B1 does not add a migration
-    version; ``create_all`` adds missing tables and does not drop data.
-    The pragma still forces a real SQLite header if nothing else is written.
-    """
-    import app.models  # noqa: F401  Registers StudentRequest on Base.metadata.
+    ``create_all`` adds a missing table and does not drop rows or rewrite
+    ``requests``. The migration then adds C1 columns when they are absent,
+    backfills creation events, and stamps ``PRAGMA user_version``.
 
-    bound = init_engine(url)
+    Phase B1 set ``user_version`` back to 0 on every call. That write is
+    gone, so the pragma can mark schema version 1.
+    """
+    import app.models  # noqa: F401  Registers tables on Base.metadata.
+    from app.migrate import apply_schema_migrations, backup_legacy_sqlite_file
+
+    database_url = url or get_database_url()
+    backup_legacy_sqlite_file(database_url)
+    bound = init_engine(database_url)
     Base.metadata.create_all(bind=bound)
     with bound.begin() as connection:
-        connection.execute(text("PRAGMA user_version = 0"))
+        apply_schema_migrations(connection)
     return bound
 
 

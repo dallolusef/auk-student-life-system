@@ -1,6 +1,118 @@
 # Handoff — Milestone 0
 
-Phase B3 is the latest slice: the request list, search, filters, and a read-only request page. Phase B2, Phase B1, and Phase A evidence are kept below. Verification for every phase was done on **Linux**, not macOS.
+Phase C1 is the latest slice: assignment, one clarification note, status changes, and activity history on the API. Phase B3, Phase B2, Phase B1, and Phase A evidence are kept below. Verification for every phase was done on **Linux**, not macOS.
+
+## Phase C1 — request assignment, notes, status, and activity
+
+Date: 22 November 2026. Branch: `feature/m0-phase-c1-request-management-api`, created from `e15df66f2e81d409c36cc6f85e46bdb1d2f26bb9` (`origin/main`, merge of PR #4). Verification environment: **Linux** 6.12.113+ x86_64, Python 3.12.3, Node.js v22.23.4, npm 10.9.9. Not run on macOS.
+
+Phase C1 lets a local caller assign a fictional request, keep one staff note, change status, and read an append-only history. It does not modify `frontend/`. It does not authenticate. The mutation routes are a demo only and must be protected before any deployment.
+
+### What is done
+
+- `assigned_to` is optional and defaults to null. The only allowed names are `Hessa`, `Fay`, `Zainah Zakarneh`, `Anas`, `Mohammed`, and `Nouriah`, defined once as `RequestAssignee`. Pydantic and a database `CHECK` both reject anything else. These names are not accounts.
+- `clarification_note` is one optional text field, maximum 2000 characters after trim. Blank values become null. Note edits are not stored in the activity history.
+- Assigning an unassigned `New` request also sets `In Progress` and writes both events in one transaction. Reassignment keeps status and the note. Unassigning keeps status. No other status changes automatically. Sending the current assignee, status, or normalized note does not write an event and does not change `updated_at`.
+- Status may be set to any of the five existing values. `Resolved` does not require a note.
+- `request_events` is append-only: `created`, `assignment_changed`, and `status_changed`. `actor` is always `demo-system`, a label for this process, not a signed-in user. `GET /api/requests/{id}/activity` returns `{"items","total"}`, oldest first.
+- `POST /api/requests` still accepts only the six Phase B1 fields. `RequestRead` now includes `assigned_to` and `clarification_note`.
+- Startup migrates an existing SQLite file in place. It does not drop `requests`. It copies a pre-C1 file once, beside the original, before altering it. `PRAGMA user_version` is no longer forced back to 0. Version 1 means this step has run. Details are in `docs/DECISIONS.md`.
+
+### Verification evidence
+
+Commands were run from this Linux machine.
+
+`cd backend && .venv/bin/python -m pytest`
+
+```text
+........................................................................ [ 63%]
+..........................................                               [100%]
+114 passed in 2.25s
+```
+
+`cd backend && .venv/bin/python -m pytest --collect-only -q`
+
+```text
+tests/test_db.py: 7
+tests/test_health.py: 3
+tests/test_migration.py: 3
+tests/test_request_management.py: 55
+tests/test_requests.py: 46
+```
+
+The previous 56 tests still pass (7 database, 3 health, 46 request). Three assertions changed because the response and the schema grew, not because the old behavior was dropped:
+
+- `test_create_request_returns_201` now expects `assigned_to` and `clarification_note` on the JSON object. Both are null after create.
+- `test_init_db_creates_sqlite_file_and_requests_table` now expects the `request_events` table, the two new columns, and `PRAGMA user_version` 1. A fresh file does not get a premigration copy.
+- `test_init_db_is_idempotent` expects both tables and version 1 after a second init.
+
+The new tests cover each demo name, rejected names (case, spaces, unknown strings, non-strings), the New-to-In-Progress pair of events, reassignment keeping status and the note, unassignment, assignment of a non-New request, same-value no-ops, note trim, clear, 2000/2001 characters, every status, invalid status, `updated_at`, 404 on each new route, missing and extra fields, activity order and contents, the absence of note text, POST still rejecting `assigned_to`, `clarification_note`, and `status`, list and detail with the new fields, and a B3-era SQLite file migrated twice.
+
+`cd frontend && npm ci && npm test && npm run build`
+
+`npm ci` added 346 packages and audited 353. It reported 4 moderate vulnerabilities. `npm test` (Vitest):
+
+```text
+Test Files  5 passed (5)
+     Tests  35 passed (35)
+  Duration  4.16s
+```
+
+`npm run build` exited 0. `tsc -b` passed. Vite 8.3.6 transformed 2399 modules and built in 356ms. It warned that the JS chunk is 519.11 kB, the same size reported for Phase B3.
+
+`git diff --stat origin/main -- frontend` produced no output. `frontend/` was not edited.
+
+Uvicorn was started with `DATABASE_URL` pointed at a copy of a SQLite file built with the pre-C1 `requests` table and two fictional rows. The untouched original stayed at `PRAGMA user_version` 0 and had no `assigned_to` column. Startup wrote `live.c1-premigration-20261122T101307178909Z.db` beside the copy, then migrated the copy. Before any new request, both old rows were still there, the new columns were null, `user_version` was 1, and each old row had one `created` event at its original `created_at` with actor `demo-system`.
+
+`curl -si -X POST http://127.0.0.1:8000/api/requests -H 'Content-Type: application/json' -d '{"student_name":"Fictional Student Three","student_id":"00033333","student_contact":"third.student@example.test","category":"Student Activities & Events","subject":"Question about a fictional club fair","description":"Fictional inquiry used to exercise assignment, a staff note, and status. No real student is involved."}'`
+
+```text
+HTTP/1.1 201 Created
+content-type: application/json
+
+{"id":3,"student_name":"Fictional Student Three","student_id":"00033333","student_contact":"third.student@example.test","category":"Student Activities & Events","subject":"Question about a fictional club fair","description":"Fictional inquiry used to exercise assignment, a staff note, and status. No real student is involved.","status":"New","assigned_to":null,"clarification_note":null,"created_at":"2026-11-22T10:13:31.830223Z","updated_at":"2026-11-22T10:13:31.830223Z"}
+```
+
+A POST that also sent `assigned_to`, `clarification_note`, and `status` returned HTTP 422 `extra_forbidden` for all three.
+
+`curl -si -X PATCH http://127.0.0.1:8000/api/requests/3/assignment -H 'Content-Type: application/json' -d '{"assigned_to":"Hessa"}'`
+
+```text
+HTTP/1.1 200 OK
+content-type: application/json
+
+{"id":3,"student_name":"Fictional Student Three","student_id":"00033333","student_contact":"third.student@example.test","category":"Student Activities & Events","subject":"Question about a fictional club fair","description":"Fictional inquiry used to exercise assignment, a staff note, and status. No real student is involved.","status":"In Progress","assigned_to":"Hessa","clarification_note":null,"created_at":"2026-11-22T10:13:31.830223Z","updated_at":"2026-11-22T10:13:31.854580Z"}
+```
+
+Reassigning to `Fay` kept `In Progress`. The trimmed note `Fictional staff note about the club fair.` was stored. Status `Awaiting Student Response` kept the note. Sending that same status again returned the same `updated_at` (`2026-11-22T10:13:31.880270Z`). Unassigning with `{"assigned_to":null}` left the status at `Awaiting Student Response`.
+
+`curl -si http://127.0.0.1:8000/api/requests/3/activity`
+
+```text
+HTTP/1.1 200 OK
+
+{"items":[{"id":3,"request_id":3,"event_type":"created","previous_value":null,"new_value":"New","actor":"demo-system","created_at":"2026-11-22T10:13:31.830223Z"},{"id":4,"request_id":3,"event_type":"assignment_changed","previous_value":null,"new_value":"Hessa","actor":"demo-system","created_at":"2026-11-22T10:13:31.854580Z"},{"id":5,"request_id":3,"event_type":"status_changed","previous_value":"New","new_value":"In Progress","actor":"demo-system","created_at":"2026-11-22T10:13:31.854580Z"},{"id":6,"request_id":3,"event_type":"assignment_changed","previous_value":"Hessa","new_value":"Fay","actor":"demo-system","created_at":"2026-11-22T10:13:31.864114Z"},{"id":7,"request_id":3,"event_type":"status_changed","previous_value":"In Progress","new_value":"Awaiting Student Response","actor":"demo-system","created_at":"2026-11-22T10:13:31.880270Z"},{"id":8,"request_id":3,"event_type":"assignment_changed","previous_value":"Fay","new_value":null,"actor":"demo-system","created_at":"2026-11-22T10:13:31.893672Z"}],"total":6}
+```
+
+The note sentence is not in that body. `hessa`, `Closed`, a missing `assigned_to`, and a 2001-character note were HTTP 422. Each new route returned `{"detail":"Request not found"}` for id 99999. Assigning `Zainah Zakarneh` to the migrated row id 1 moved it from `New` to `In Progress` and left `created_at` at `2026-01-15T08:30:00Z`. Row 2 was unchanged.
+
+### Known limitations
+
+- Verified on Linux only.
+- The mutation routes and the activity route are unauthenticated. Staff-only access is not enforced. They must not be deployed until Entra ID and server-side role checks protect them.
+- `RequestRead`, including the list, returns `clarification_note`. Activity does not. The list screen still does not show the note, and that is not access control.
+- A fresh database and a migrated database enforce the same assignee list and note length, but the `CHECK` is a named table constraint on a fresh file and a column constraint on a migrated file. New columns are appended on a migrated file and appear before the timestamps on a fresh file.
+- Activity is the full history. This phase does not page it. `actor` is a fixed demo label.
+- `npm ci` reported 4 moderate vulnerabilities. The production JS chunk is still about 519 kB.
+- No pull request was opened. `main` was not updated.
+
+### Next steps (not started)
+
+The screens that call these routes, follow-ups, reports, and authentication. Role checks belong on the server, including inside `apply_request_filters`.
+
+
+
+
 
 ## Phase B3 — request list, search, and read-only detail
 

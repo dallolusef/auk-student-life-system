@@ -25,6 +25,7 @@ from app.models import (
     STUDENT_NAME_MAX_LENGTH,
     SUBJECT_MAX_LENGTH,
     RequestCategory,
+    RequestStatus,
     StudentRequest,
 )
 
@@ -470,3 +471,453 @@ def test_create_request_enforces_documented_max_lengths() -> None:
         return [accepted.status_code, *rejected]
 
     assert _run(_scenario) == [201, 422, 422, 422, 422, 422]
+
+
+def test_list_without_filters_keeps_the_unfiltered_page() -> None:
+    async def _scenario() -> None:
+        created_ids: list[int] = []
+        for subject in ("First fictional", "Second fictional", "Third fictional"):
+            response = await _request("POST", "/api/requests", json=_payload(subject=subject))
+            assert response.status_code == 201
+            created_ids.append(int(response.json()["id"]))
+
+        plain = await _request("GET", "/api/requests")
+        explicit = await _request(
+            "GET",
+            "/api/requests",
+            params={"limit": 20, "offset": 0},
+        )
+        assert plain.status_code == 200
+        assert plain.json() == explicit.json()
+        body = plain.json()
+        assert set(body) == {"items", "total", "limit", "offset"}
+        assert body["total"] == 3
+        assert body["limit"] == 20
+        assert body["offset"] == 0
+        assert [item["id"] for item in body["items"]] == list(reversed(created_ids))
+        first = body["items"][0]
+        assert "student_contact" in first
+        assert "description" in first
+
+    _run(_scenario)
+
+
+def test_list_search_matches_subject_name_and_student_id() -> None:
+    async def _scenario() -> None:
+        created: dict[str, int] = {}
+        rows = (
+            ("club", "Fictional club fair", "Fictional Student 01", "00011111"),
+            ("name", "Payment question", "Fictional Student 02", "00022222"),
+            ("id", "Other topic", "Fictional Student 03", "00012345"),
+        )
+        for key, subject, name, student_id in rows:
+            response = await _request(
+                "POST",
+                "/api/requests",
+                json=_payload(subject=subject, student_name=name, student_id=student_id),
+            )
+            assert response.status_code == 201
+            created[key] = int(response.json()["id"])
+
+        by_subject = await _request("GET", "/api/requests", params={"q": "club fair"})
+        assert by_subject.status_code == 200
+        assert [item["id"] for item in by_subject.json()["items"]] == [created["club"]]
+
+        by_name = await _request("GET", "/api/requests", params={"q": "Student 02"})
+        assert [item["id"] for item in by_name.json()["items"]] == [created["name"]]
+
+        by_id = await _request("GET", "/api/requests", params={"q": "000123"})
+        assert by_id.json()["total"] == 1
+        assert [item["id"] for item in by_id.json()["items"]] == [created["id"]]
+        assert by_id.json()["items"][0]["student_id"] == "00012345"
+
+    _run(_scenario)
+
+
+def test_list_search_is_case_insensitive_and_partial() -> None:
+    async def _scenario() -> None:
+        response = await _request(
+            "POST",
+            "/api/requests",
+            json=_payload(subject="Campus Club Fair", student_name="Fictional Student"),
+        )
+        assert response.status_code == 201
+        created_id = int(response.json()["id"])
+        await _request(
+            "POST",
+            "/api/requests",
+            json=_payload(subject="Unrelated allowance", student_name="Another Person"),
+        )
+
+        for term in ("CLUB", "campus", "fair", "fictional student"):
+            listed = await _request("GET", "/api/requests", params={"q": term})
+            assert listed.status_code == 200, term
+            assert [item["id"] for item in listed.json()["items"]] == [created_id], term
+
+    _run(_scenario)
+
+
+def test_list_search_trims_whitespace_and_ignores_blank_terms() -> None:
+    async def _scenario() -> None:
+        response = await _request(
+            "POST",
+            "/api/requests",
+            json=_payload(subject="Campus club fair"),
+        )
+        assert response.status_code == 201
+        created_id = int(response.json()["id"])
+
+        trimmed = await _request("GET", "/api/requests", params={"q": "  club  "})
+        assert trimmed.status_code == 200
+        assert [item["id"] for item in trimmed.json()["items"]] == [created_id]
+
+        for blank in ("   ", "\n\t ", " " * 201):
+            listed = await _request("GET", "/api/requests", params={"q": blank})
+            assert listed.status_code == 200, repr(blank)
+            assert listed.json()["total"] == 1
+            assert [item["id"] for item in listed.json()["items"]] == [created_id]
+
+    _run(_scenario)
+
+
+def test_list_search_treats_like_wildcards_as_literals() -> None:
+    async def _scenario() -> None:
+        created: dict[str, int] = {}
+        for key, subject in (
+            ("percent", "100% done"),
+            ("underscore", "file_name"),
+            ("slash", "a\\b path"),
+            ("plain", "1000 complete"),
+        ):
+            response = await _request(
+                "POST",
+                "/api/requests",
+                json=_payload(subject=subject, student_id=f"000{key[:4]}"),
+            )
+            assert response.status_code == 201
+            created[key] = int(response.json()["id"])
+
+        percent = await _request("GET", "/api/requests", params={"q": "%"})
+        assert percent.status_code == 200
+        assert [item["id"] for item in percent.json()["items"]] == [created["percent"]]
+
+        exact_percent = await _request("GET", "/api/requests", params={"q": "100%"})
+        assert [item["id"] for item in exact_percent.json()["items"]] == [created["percent"]]
+
+        underscore = await _request("GET", "/api/requests", params={"q": "_"})
+        assert [item["id"] for item in underscore.json()["items"]] == [created["underscore"]]
+
+        slash = await _request("GET", "/api/requests", params={"q": "\\"})
+        assert [item["id"] for item in slash.json()["items"]] == [created["slash"]]
+
+        plain = await _request("GET", "/api/requests", params={"q": "complete"})
+        assert [item["id"] for item in plain.json()["items"]] == [created["plain"]]
+
+    _run(_scenario)
+
+
+def test_list_search_rejects_201_characters_and_accepts_200() -> None:
+    async def _scenario() -> None:
+        subject = "S" * 200
+        response = await _request("POST", "/api/requests", json=_payload(subject=subject))
+        assert response.status_code == 201
+        created_id = int(response.json()["id"])
+
+        accepted = await _request("GET", "/api/requests", params={"q": subject})
+        assert accepted.status_code == 200
+        assert [item["id"] for item in accepted.json()["items"]] == [created_id]
+
+        padded = await _request("GET", "/api/requests", params={"q": f"  {subject}  "})
+        assert padded.status_code == 200
+        assert [item["id"] for item in padded.json()["items"]] == [created_id]
+
+        rejected = await _request("GET", "/api/requests", params={"q": subject + "x"})
+        assert rejected.status_code == 422
+
+        still_there = await _request("GET", "/api/requests")
+        assert still_there.json()["total"] == 1
+
+    _run(_scenario)
+
+
+def test_list_category_filter_accepts_known_values_and_rejects_others() -> None:
+    async def _scenario() -> None:
+        created: dict[str, int] = {}
+        for category in (
+            RequestCategory.CLUBS_AND_ORGANIZATIONS,
+            RequestCategory.STUDENT_EMPLOYMENT,
+        ):
+            response = await _request(
+                "POST",
+                "/api/requests",
+                json=_payload(category=category.value, subject=category.value),
+            )
+            assert response.status_code == 201
+            created[category.value] = int(response.json()["id"])
+
+        clubs = await _request(
+            "GET",
+            "/api/requests",
+            params={"category": "Clubs & Organizations"},
+        )
+        assert clubs.status_code == 200
+        assert clubs.json()["total"] == 1
+        assert [item["id"] for item in clubs.json()["items"]] == [
+            created["Clubs & Organizations"]
+        ]
+
+        for invalid in ("Housing", "clubs & organizations", ""):
+            rejected = await _request(
+                "GET",
+                "/api/requests",
+                params={"category": invalid},
+            )
+            assert rejected.status_code == 422, invalid
+
+    _run(_scenario)
+
+
+def test_list_status_filter_accepts_known_values_and_rejects_others() -> None:
+    async def _scenario() -> None:
+        created: list[int] = []
+        for subject in ("Keep new", "Make pending"):
+            response = await _request("POST", "/api/requests", json=_payload(subject=subject))
+            assert response.status_code == 201
+            created.append(int(response.json()["id"]))
+
+        assert database.SessionLocal is not None
+        with database.SessionLocal() as session:
+            row = session.get(StudentRequest, created[1])
+            assert row is not None
+            row.status = RequestStatus.PENDING.value
+            session.commit()
+
+        pending = await _request("GET", "/api/requests", params={"status": "Pending"})
+        assert pending.status_code == 200
+        assert pending.json()["total"] == 1
+        assert [item["id"] for item in pending.json()["items"]] == [created[1]]
+
+        fresh = await _request("GET", "/api/requests", params={"status": "New"})
+        assert fresh.status_code == 200
+        assert [item["id"] for item in fresh.json()["items"]] == [created[0]]
+
+        for invalid in ("Closed", "pending", ""):
+            rejected = await _request("GET", "/api/requests", params={"status": invalid})
+            assert rejected.status_code == 422, invalid
+
+    _run(_scenario)
+
+
+def test_list_filters_combine_with_and() -> None:
+    async def _scenario() -> None:
+        specs = (
+            ("Clubs & Organizations", "club fair booth", "New"),
+            ("Clubs & Organizations", "budget question", "New"),
+            ("Student Employment", "club fair booth", "New"),
+            ("Clubs & Organizations", "club fair booth", "Pending"),
+        )
+        created: list[int] = []
+        for category, subject, row_status in specs:
+            response = await _request(
+                "POST",
+                "/api/requests",
+                json=_payload(category=category, subject=subject),
+            )
+            assert response.status_code == 201
+            created.append(int(response.json()["id"]))
+
+        assert database.SessionLocal is not None
+        with database.SessionLocal() as session:
+            row = session.get(StudentRequest, created[3])
+            assert row is not None
+            row.status = "Pending"
+            session.commit()
+
+        combined = await _request(
+            "GET",
+            "/api/requests",
+            params={"q": "club", "category": "Clubs & Organizations", "status": "New"},
+        )
+        assert combined.status_code == 200
+        assert combined.json()["total"] == 1
+        assert [item["id"] for item in combined.json()["items"]] == [created[0]]
+
+        without_status = await _request(
+            "GET",
+            "/api/requests",
+            params={"q": "club", "category": "Clubs & Organizations"},
+        )
+        assert without_status.json()["total"] == 2
+        assert [item["id"] for item in without_status.json()["items"]] == [
+            created[3],
+            created[0],
+        ]
+
+    _run(_scenario)
+
+
+def test_list_total_and_pagination_follow_the_filtered_set() -> None:
+    async def _scenario() -> None:
+        club_ids: list[int] = []
+        for index in range(21):
+            response = await _request(
+                "POST",
+                "/api/requests",
+                json=_payload(
+                    category="Clubs & Organizations",
+                    subject=f"Club item {index:02d}",
+                    student_id=f"{index:08d}",
+                ),
+            )
+            assert response.status_code == 201
+            club_ids.append(int(response.json()["id"]))
+        for index in range(3):
+            response = await _request(
+                "POST",
+                "/api/requests",
+                json=_payload(
+                    category="Student Employment",
+                    subject=f"Job item {index:02d}",
+                    student_id=f"9{index:07d}",
+                ),
+            )
+            assert response.status_code == 201
+
+        newest_clubs = list(reversed(club_ids))
+        first = await _request(
+            "GET",
+            "/api/requests",
+            params={"category": "Clubs & Organizations", "limit": 20, "offset": 0},
+        )
+        assert first.status_code == 200
+        body = first.json()
+        assert body["total"] == 21
+        assert body["limit"] == 20
+        assert body["offset"] == 0
+        assert [item["id"] for item in body["items"]] == newest_clubs[:20]
+        assert all(item["category"] == "Clubs & Organizations" for item in body["items"])
+
+        second = await _request(
+            "GET",
+            "/api/requests",
+            params={"category": "Clubs & Organizations", "limit": 20, "offset": 20},
+        )
+        assert second.json()["total"] == 21
+        assert [item["id"] for item in second.json()["items"]] == [club_ids[0]]
+
+        everything = await _request("GET", "/api/requests", params={"limit": 100})
+        assert everything.json()["total"] == 24
+
+    _run(_scenario)
+
+
+def test_list_filtered_results_stay_newest_first() -> None:
+    async def _scenario() -> None:
+        created_ids: list[int] = []
+        for subject in ("Match one", "Match two", "Match three", "Different category"):
+            response = await _request(
+                "POST",
+                "/api/requests",
+                json=_payload(
+                    subject=subject,
+                    category=(
+                        "Student Employment"
+                        if subject == "Different category"
+                        else "Clubs & Organizations"
+                    ),
+                ),
+            )
+            assert response.status_code == 201
+            created_ids.append(int(response.json()["id"]))
+
+        assert database.SessionLocal is not None
+        tied = datetime(2026, 11, 1, 9, 0, tzinfo=timezone.utc)
+        newer = datetime(2026, 11, 3, 9, 0, tzinfo=timezone.utc)
+        newest_other = datetime(2026, 11, 4, 9, 0, tzinfo=timezone.utc)
+        with database.SessionLocal() as session:
+            rows = {row.id: row for row in session.scalars(select(StudentRequest))}
+            rows[created_ids[0]].created_at = tied
+            rows[created_ids[1]].created_at = newer
+            rows[created_ids[2]].created_at = tied
+            rows[created_ids[3]].created_at = newest_other
+            session.commit()
+
+        listed = await _request(
+            "GET",
+            "/api/requests",
+            params={"category": "Clubs & Organizations"},
+        )
+        assert listed.status_code == 200
+        assert listed.json()["total"] == 3
+        assert [item["id"] for item in listed.json()["items"]] == [
+            created_ids[1],
+            created_ids[2],
+            created_ids[0],
+        ]
+
+    _run(_scenario)
+
+
+def test_list_search_does_not_match_contact_or_description() -> None:
+    async def _scenario() -> None:
+        response = await _request(
+            "POST",
+            "/api/requests",
+            json=_payload(
+                subject="Ordinary subject",
+                student_name="Fictional Student",
+                student_id="00011111",
+                student_contact="unique-contact-token@example.test",
+                description="unique-description-token for this fictional row",
+            ),
+        )
+        assert response.status_code == 201
+
+        for term in ("unique-contact-token", "unique-description-token"):
+            listed = await _request("GET", "/api/requests", params={"q": term})
+            assert listed.status_code == 200, term
+            assert listed.json()["total"] == 0, term
+
+        matched = await _request("GET", "/api/requests", params={"q": "Ordinary"})
+        assert matched.json()["total"] == 1
+        assert matched.json()["items"][0]["student_contact"] == "unique-contact-token@example.test"
+        assert "unique-description-token" in matched.json()["items"][0]["description"]
+
+    _run(_scenario)
+
+
+def test_list_search_treats_sql_like_input_as_literal_text() -> None:
+    async def _scenario() -> None:
+        normal = await _request(
+            "POST",
+            "/api/requests",
+            json=_payload(subject="Ordinary fictional subject"),
+        )
+        assert normal.status_code == 201
+        injected_subject = "' OR 1=1 --"
+        injected = await _request(
+            "POST",
+            "/api/requests",
+            json=_payload(subject=injected_subject, student_id="00055555"),
+        )
+        assert injected.status_code == 201
+        injected_id = int(injected.json()["id"])
+
+        for term in (
+            "' OR 1=1 --",
+            "' OR '1'='1",
+            "'; DROP TABLE requests; --",
+            "%' OR 1=1 --",
+        ):
+            listed = await _request("GET", "/api/requests", params={"q": term})
+            assert listed.status_code == 200, term
+            if term == injected_subject:
+                assert [item["id"] for item in listed.json()["items"]] == [injected_id]
+            else:
+                assert listed.json()["total"] == 0, term
+
+        remaining = await _request("GET", "/api/requests")
+        assert remaining.status_code == 200
+        assert remaining.json()["total"] == 2
+
+    _run(_scenario)

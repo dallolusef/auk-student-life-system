@@ -1,6 +1,77 @@
 # Handoff — Milestone 0
 
-Phase B2 is the latest slice: the Create Request page. Phase B1 and Phase A evidence are kept below. Verification for every phase was done on **Linux**, not macOS.
+Phase B3 is the latest slice: the request list, search, filters, and a read-only request page. Phase B2, Phase B1, and Phase A evidence are kept below. Verification for every phase was done on **Linux**, not macOS.
+
+## Phase B3 — request list, search, and read-only detail
+
+Date: 9 November 2026. Branch: `feature/m0-phase-b3-request-list`, created from `11750e5d8472b174a3bff63e0c0308ab9af5ee12` (`origin/main`, merge of PR #3). Verification environment: **Linux** 6.12.113+ x86_64, Python 3.12.3, Node.js v22.23.4, npm 10.9.9. Not run on macOS.
+
+Phase B3 lists fictional requests and opens one record. It does not assign requests, change status, add notes, or authenticate. The database schema is unchanged.
+
+### What is done
+
+- `GET /api/requests` takes optional `q`, `category`, and `status`. They combine with AND. `total` counts the filtered rows. Pagination and newest-first ordering are unchanged. The JSON shape is still `{items, total, limit, offset}`, and each item is still a full record.
+- `q` is trimmed. A blank term is ignored. More than 200 characters after trimming is HTTP 422. Matching is a case-insensitive substring of subject, student name, or student ID. `%`, `_`, and `\` are literal. Searching `000123` matches student ID `00012345`.
+- `apply_request_filters` is the single query builder. A future role rule belongs there and is not implemented.
+- `/requests` replaces the placeholder: search, category, status, previous/next, and `Showing X–Y of Z`. Filters and page are URL query params. A filter change returns to page 1. Bad category, status, page, or an over-long `q` is ignored and is not sent. Desktop uses a table. At 390px the same rows are cards. Contact and description are not on the list.
+- `/requests/:id` is read-only. A non-numeric id shows **Request not found** and does not call the API. **Back to requests** keeps the list query when the row was opened from the list.
+- `frontend/src/components/ui/table.tsx` is shadcn table source. No new runtime dependency.
+
+### Verification evidence
+
+Commands were run from this Linux machine.
+
+`cd backend && .venv/bin/python -m pytest`
+
+```text
+........................................................                 [100%]
+56 passed in 1.34s
+```
+
+The previous 43 tests still pass. The 13 new tests cover an unfiltered page, search by subject, name, and id, case and partial matches, trimmed and blank terms, literal `%` `_` and `\`, the 200/201 character limit, valid and invalid category, valid and invalid status, AND filters, filtered totals and pages, newest-first order, leading-zero ids, and SQL-like text treated as a literal.
+
+`cd frontend && npm test`
+
+```text
+Test Files  5 passed (5)
+     Tests  35 passed (35)
+  Duration  4.36s
+```
+
+The previous 17 tests still pass, including Create Request, the dashboard, and health. The new tests cover the list columns, hidden contact and description, loading, empty, no-results with clear, error and retry, query params, page reset, previous/next bounds, URL restore, malformed params, back/forward, row navigation, detail fields, 404, a non-numeric id, and the back link.
+
+`cd frontend && npm run lint` exited 0. oxlint reported the same five pre-existing warnings (`button.tsx`, `badge.tsx`, `use-mobile.ts`, `sidebar.tsx`, `health-context.tsx`). No new warning, and no error.
+
+`cd frontend && npm run build` exited 0. `tsc -b` passed. Vite 8.3.6 transformed 2399 modules and built in 375ms. It warned that the JS chunk is 519.11 kB.
+
+`git diff origin/main -- backend/app/models.py` produced no output.
+
+Uvicorn was started with `uvicorn app.main:app --host 127.0.0.1 --port 8000`, and `npm run dev` served http://127.0.0.1:5173/. `curl` created 25 fictional requests (names `Fictional Student 01` through `Fictional Student 25`, student IDs with leading zeros, one id `00012345`). `GET /api/requests?q=000123` returned that one row.
+
+Headless Chrome on Linux then checked the app: the desktop table, search `000123` (one row, contact not shown), browser back and forward, refresh with `q` in the URL, category and status filters including a no-results clear, previous/next bounds, opening a row, the detail fields, a missing id, and a non-numeric id. At 390px the table wrapper computed `display: none` and the cards computed `display: flex`. Screenshots from that pass:
+
+- `/opt/cursor/artifacts/b3-list-desktop.png`
+- `/opt/cursor/artifacts/b3-list-filtered-desktop.png`
+- `/opt/cursor/artifacts/b3-list-mobile.png`
+- `/opt/cursor/artifacts/b3-detail-desktop.png`
+- `/opt/cursor/artifacts/b3-detail-mobile.png`
+- `/opt/cursor/artifacts/b3-detail-404.png`
+
+Those 25 rows are in the gitignored SQLite file only.
+
+### Known limitations
+
+- Verified on Linux only.
+- Hiding contact and description on the list is not access control. Any caller can still read the full JSON. There is no sign-in.
+- oxlint still exits 0 with the five Phase A warnings. `npm ci` reported 6 vulnerabilities (2 low, 4 moderate), the same count as Phase B2.
+- The production JS chunk is about 519 kB, over Vite's 500 kB warning.
+- No pull request was opened. `main` was not updated.
+
+### Next steps (not started)
+
+Status changes, assignment, follow-ups, reports, and authentication. Role scoping, when it is approved, belongs in `apply_request_filters`. New columns need a non-destructive migration tool such as Alembic.
+
+
 
 ## Phase B2 — create request page
 

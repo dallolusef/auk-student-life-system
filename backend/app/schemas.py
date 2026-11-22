@@ -97,7 +97,10 @@ class RequestListResponse(BaseModel):
 
     items: list[RequestRead]
     total: int = Field(
-        description="Number of requests in the whole collection, ignoring limit and offset."
+        description=(
+            "Number of requests matching the current filters, ignoring limit and offset. "
+            "With no filters, this is the whole collection."
+        )
     )
     limit: int
     offset: int

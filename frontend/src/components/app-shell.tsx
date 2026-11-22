@@ -42,8 +42,11 @@ const NAV_ITEMS: {
 ]
 
 function isCurrent(pathname: string, to: string): boolean {
-  if (to === "/" || to === "/requests") {
-    return pathname === to
+  if (to === "/") {
+    return pathname === "/"
+  }
+  if (to === "/requests") {
+    return pathname === "/requests" || /^\/requests\/\d+$/.test(pathname)
   }
   return pathname === to || pathname.startsWith(`${to}/`)
 }
@@ -95,7 +98,7 @@ function AppSidebar() {
       </SidebarContent>
       <SidebarFooter>
         <div className="px-2 group-data-[collapsible=icon]:hidden">
-          <Badge variant="outline">Phase B2</Badge>
+          <Badge variant="outline">Phase B3</Badge>
         </div>
       </SidebarFooter>
       <SidebarRail />

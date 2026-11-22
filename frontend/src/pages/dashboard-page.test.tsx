@@ -24,7 +24,7 @@ describe("existing shell", () => {
     expect(
       await screen.findByRole("heading", { level: 1, name: "Requests" }),
     ).toBeInTheDocument()
-    expect(screen.getByText(/request list is not in this phase/i)).toBeInTheDocument()
+    expect(screen.getByRole("searchbox", { name: "Search" })).toBeInTheDocument()
 
     await user.click(screen.getByRole("link", { name: "Create Request" }))
     expect(

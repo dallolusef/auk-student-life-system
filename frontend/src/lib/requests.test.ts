@@ -1,13 +1,24 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 
 import {
+  CLARIFICATION_NOTE_MAX_LENGTH,
   EMPTY_REQUEST_FORM,
   FIELD_LIMITS,
+  REQUEST_ASSIGNEES,
   SEARCH_MAX_LENGTH,
+  activityActorLabel,
+  describeActivityEvent,
   fieldErrorsFromDetail,
+  formatAssignee,
+  getActivity,
+  getRequest,
+  managementErrorMessage,
   parseRequestId,
   parseRequestListParams,
   toCreatePayload,
+  updateAssignment,
+  updateNote,
+  updateStatus,
   validateRequestForm,
   type RequestFormValues,
 } from "@/lib/requests"
@@ -139,5 +150,218 @@ describe("fieldErrorsFromDetail", () => {
     ])
     expect(parsed.fieldErrors.student_name).toMatch(/200/)
     expect(parsed.summary).toMatch(/highlighted fields/)
+  })
+})
+
+const apiRequest = {
+  id: 4,
+  student_name: "Fictional Student",
+  student_id: "00012345",
+  student_contact: "fictional.student@example.test",
+  category: "General Student Life Inquiries",
+  subject: "Question about a campus club fair",
+  description: "Fictional description.",
+  status: "New",
+  assigned_to: null,
+  clarification_note: null,
+  created_at: "2026-11-09T10:12:01.313455Z",
+  updated_at: "2026-11-09T10:12:01.313455Z",
+}
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  })
+}
+
+describe("request management client", () => {
+  it("keeps one assignee list and describes activity without naming a person", () => {
+    expect([...REQUEST_ASSIGNEES]).toEqual([
+      "Hessa",
+      "Fay",
+      "Zainah Zakarneh",
+      "Anas",
+      "Mohammed",
+      "Nouriah",
+    ])
+    expect(formatAssignee(null)).toBe("Unassigned")
+    expect(formatAssignee("Fay")).toBe("Fay")
+    expect(
+      describeActivityEvent({
+        event_type: "created",
+        previous_value: null,
+        new_value: "New",
+      }),
+    ).toBe("Request created")
+    expect(
+      describeActivityEvent({
+        event_type: "assignment_changed",
+        previous_value: null,
+        new_value: "Hessa",
+      }),
+    ).toBe("Assigned to Hessa")
+    expect(
+      describeActivityEvent({
+        event_type: "assignment_changed",
+        previous_value: "Hessa",
+        new_value: "Nouriah",
+      }),
+    ).toBe("Reassigned from Hessa to Nouriah")
+    expect(
+      describeActivityEvent({
+        event_type: "assignment_changed",
+        previous_value: "Fay",
+        new_value: null,
+      }),
+    ).toBe("Unassigned (was Fay)")
+    expect(
+      describeActivityEvent({
+        event_type: "status_changed",
+        previous_value: "New",
+        new_value: "In Progress",
+      }),
+    ).toBe("Status changed from New to In Progress")
+    expect(activityActorLabel("demo-system")).toBe("Recorded by demo system")
+    expect(activityActorLabel("demo-system")).not.toBe("demo-system")
+    expect(activityActorLabel("Hessa")).toBeNull()
+  })
+
+  it("maps management 422 details to readable messages", () => {
+    expect(
+      managementErrorMessage(
+        [{ type: "enum", loc: ["body", "assigned_to"], msg: "Input should be 'Hessa'" }],
+        "assigned_to",
+      ),
+    ).toBe("Choose Unassigned or one of the listed employees.")
+    expect(
+      managementErrorMessage(
+        [{ type: "literal_error", loc: ["body", "status"], msg: "Input should be 'New'" }],
+        "status",
+      ),
+    ).toBe("Choose one of the five request statuses.")
+    expect(
+      managementErrorMessage(
+        [
+          {
+            type: "value_error",
+            loc: ["body", "clarification_note"],
+            msg: "Value error, clarification_note must be at most 2000 characters",
+          },
+        ],
+        "clarification_note",
+      ),
+    ).toBe("Internal clarification note must be 2000 characters or fewer.")
+    expect(managementErrorMessage("Request not found", "assigned_to")).toBe("Request not found")
+  })
+
+  it("patches assignment, status, and note, and rejects an over-long note locally", async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+      if ("assigned_to" in body) {
+        return json({
+          ...apiRequest,
+          assigned_to: body.assigned_to,
+          status: body.assigned_to == null ? "Pending" : "In Progress",
+        })
+      }
+      if ("status" in body) {
+        return json({ ...apiRequest, status: body.status })
+      }
+      return json({ ...apiRequest, clarification_note: body.clarification_note })
+    })
+    vi.stubGlobal("fetch", fetchMock)
+
+    const assigned = await updateAssignment(4, "Hessa")
+    expect(assigned.assigned_to).toBe("Hessa")
+    expect(assigned.status).toBe("In Progress")
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/requests/4/assignment",
+      expect.objectContaining({
+        method: "PATCH",
+        body: JSON.stringify({ assigned_to: "Hessa" }),
+      }),
+    )
+
+    const cleared = await updateAssignment(4, null)
+    expect(cleared.assigned_to).toBeNull()
+    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({ assigned_to: null })
+
+    const status = await updateStatus(4, "Resolved")
+    expect(status.status).toBe("Resolved")
+    expect(JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body))).toEqual({ status: "Resolved" })
+
+    const noted = await updateNote(4, "  Fictional staff note  ")
+    expect(noted.clarification_note).toBe("Fictional staff note")
+    expect(JSON.parse(String(fetchMock.mock.calls[3]?.[1]?.body))).toEqual({
+      clarification_note: "Fictional staff note",
+    })
+
+    const blank = await updateNote(4, "   ")
+    expect(blank.clarification_note).toBeNull()
+    expect(JSON.parse(String(fetchMock.mock.calls[4]?.[1]?.body))).toEqual({
+      clarification_note: null,
+    })
+
+    const callsBefore = fetchMock.mock.calls.length
+    await expect(updateNote(4, "n".repeat(CLARIFICATION_NOTE_MAX_LENGTH + 1))).rejects.toThrow(
+      /2000/,
+    )
+    expect(fetchMock.mock.calls.length).toBe(callsBefore)
+  })
+
+  it("maps network failures, 404, and an unreadable activity payload", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        throw new TypeError("Failed to fetch")
+      }),
+    )
+    await expect(updateStatus(4, "Pending")).rejects.toMatchObject({
+      message: expect.stringMatching(/could not be sent/),
+      status: null,
+    })
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => json({ detail: "Request not found" }, 404)),
+    )
+    await expect(updateAssignment(4, "Fay")).rejects.toMatchObject({
+      message: "Request not found",
+      status: 404,
+    })
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => json({ ...apiRequest })),
+    )
+    await expect(getActivity(4)).rejects.toThrow(/activity response could not be read/)
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => json({ id: 4, status: "New" })),
+    )
+    await expect(getRequest(4)).rejects.toThrow(/could not be read/)
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        json({
+          items: [
+            {
+              id: 1,
+              request_id: 4,
+              event_type: "created",
+              previous_value: null,
+              new_value: "New",
+              actor: "demo-system",
+              created_at: apiRequest.created_at,
+            },
+          ],
+          total: 1,
+        }),
+      ),
+    )
+    await expect(getActivity(4)).resolves.toMatchObject({ total: 1 })
   })
 })

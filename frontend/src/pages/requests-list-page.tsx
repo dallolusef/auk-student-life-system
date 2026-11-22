@@ -38,6 +38,7 @@ import {
   REQUEST_STATUSES,
   RequestApiError,
   SEARCH_MAX_LENGTH,
+  formatAssignee,
   formatRequestDate,
   isAbortError,
   isRequestCategory,
@@ -160,8 +161,8 @@ export function RequestsListPage() {
         <h1 className="font-heading text-2xl font-medium tracking-tight">Requests</h1>
         <p className="max-w-2xl text-sm text-muted-foreground">
           Fictional requests stored on this machine, newest first. Open a row
-          for the full record, including contact and description. This page
-          does not assign a request or change its status.
+          for the full record, including contact and description. Assign a
+          request, change its status, or edit the internal note on that page.
         </p>
       </div>
 
@@ -293,6 +294,7 @@ export function RequestsListPage() {
                       <TableHead>Student name</TableHead>
                       <TableHead>Category</TableHead>
                       <TableHead>Status</TableHead>
+                      <TableHead>Assigned To</TableHead>
                       <TableHead>Created</TableHead>
                     </TableRow>
                   </TableHeader>
@@ -323,6 +325,9 @@ export function RequestsListPage() {
                         <TableCell className="whitespace-normal">{item.category}</TableCell>
                         <TableCell>
                           <Badge variant="outline">{item.status}</Badge>
+                        </TableCell>
+                        <TableCell className="whitespace-normal">
+                          {formatAssignee(item.assigned_to)}
                         </TableCell>
                         <TableCell>
                           <time dateTime={item.created_at}>{formatRequestDate(item.created_at)}</time>
@@ -469,6 +474,10 @@ function RequestCard({ item, listSearch }: { item: StoredRequest; listSearch: st
         <div className="flex flex-col gap-1">
           <dt className="text-muted-foreground">Category</dt>
           <dd>{item.category}</dd>
+        </div>
+        <div className="flex flex-col gap-1">
+          <dt className="text-muted-foreground">Assigned To</dt>
+          <dd>{formatAssignee(item.assigned_to)}</dd>
         </div>
       </dl>
     </Link>

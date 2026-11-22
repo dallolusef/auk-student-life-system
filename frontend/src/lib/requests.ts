@@ -21,6 +21,33 @@ export const REQUEST_STATUSES = [
 
 export type RequestStatus = (typeof REQUEST_STATUSES)[number]
 
+export const REQUEST_ASSIGNEES = [
+  "Hessa",
+  "Fay",
+  "Zainah Zakarneh",
+  "Anas",
+  "Mohammed",
+  "Nouriah",
+] as const
+
+export type RequestAssignee = (typeof REQUEST_ASSIGNEES)[number]
+
+/** Select value for a null assignee. It is never sent to the API. */
+export const UNASSIGNED_ASSIGNEE_VALUE = "unassigned"
+
+export const CLARIFICATION_NOTE_MAX_LENGTH = 2000
+
+/** Fixed activity label from the API. It names the demo process, not a person. */
+export const DEMO_ACTIVITY_ACTOR = "demo-system"
+
+export const ACTIVITY_EVENT_TYPES = [
+  "created",
+  "assignment_changed",
+  "status_changed",
+] as const
+
+export type ActivityEventType = (typeof ACTIVITY_EVENT_TYPES)[number]
+
 export const SEARCH_MAX_LENGTH = 200
 export const REQUEST_PAGE_SIZE = 20
 
@@ -76,10 +103,29 @@ export type RequestCreatePayload = {
 
 export type StoredRequest = RequestCreatePayload & {
   id: number
-  status: string
+  status: RequestStatus
+  assigned_to: RequestAssignee | null
+  clarification_note: string | null
   created_at: string
   updated_at: string
 }
+
+export type ActivityEvent = {
+  id: number
+  request_id: number
+  event_type: ActivityEventType
+  previous_value: string | null
+  new_value: string | null
+  actor: string
+  created_at: string
+}
+
+export type ActivityResponse = {
+  items: ActivityEvent[]
+  total: number
+}
+
+export type ManagementField = "assigned_to" | "status" | "clarification_note"
 
 export type RequestListParams = {
   q: string
@@ -115,6 +161,131 @@ export function isRequestCategory(value: string): value is RequestCategory {
 
 export function isRequestStatus(value: string): value is RequestStatus {
   return (REQUEST_STATUSES as readonly string[]).includes(value)
+}
+
+export function isRequestAssignee(value: string): value is RequestAssignee {
+  return (REQUEST_ASSIGNEES as readonly string[]).includes(value)
+}
+
+export function isActivityEventType(value: string): value is ActivityEventType {
+  return (ACTIVITY_EVENT_TYPES as readonly string[]).includes(value)
+}
+
+export function formatAssignee(value: string | null | undefined): string {
+  if (value == null || value.trim() === "") {
+    return "Unassigned"
+  }
+  return value
+}
+
+export function noteExceedsLimit(value: string): boolean {
+  return value.length > CLARIFICATION_NOTE_MAX_LENGTH
+}
+
+export function normalizeClarificationNote(value: string | null): string | null {
+  if (value == null) {
+    return null
+  }
+  const trimmed = value.trim()
+  return trimmed.length === 0 ? null : trimmed
+}
+
+export function describeActivityEvent(
+  event: Pick<ActivityEvent, "event_type" | "previous_value" | "new_value">,
+): string {
+  if (event.event_type === "created") {
+    return "Request created"
+  }
+  if (event.event_type === "assignment_changed") {
+    const previous = event.previous_value
+    const next = event.new_value
+    if (previous && next) {
+      return `Reassigned from ${previous} to ${next}`
+    }
+    if (next) {
+      return `Assigned to ${next}`
+    }
+    if (previous) {
+      return `Unassigned (was ${previous})`
+    }
+    return "Assignment updated"
+  }
+  if (event.event_type === "status_changed") {
+    if (event.previous_value && event.new_value) {
+      return `Status changed from ${event.previous_value} to ${event.new_value}`
+    }
+    if (event.new_value) {
+      return `Status changed to ${event.new_value}`
+    }
+    return "Status changed"
+  }
+  return "Activity recorded"
+}
+
+export function activityActorLabel(actor: string): string | null {
+  if (actor === DEMO_ACTIVITY_ACTOR) {
+    return "Recorded by demo system"
+  }
+  return null
+}
+
+const MANAGEMENT_FALLBACK: Record<ManagementField, string> = {
+  assigned_to: "Choose Unassigned or one of the listed employees.",
+  status: "Choose one of the five request statuses.",
+  clarification_note: "The note could not be saved. Use 2000 characters or fewer.",
+}
+
+export function managementErrorMessage(detail: unknown, field: ManagementField): string {
+  if (typeof detail === "string" && detail.trim()) {
+    return readableManagementDetail(detail.trim(), field)
+  }
+  if (!Array.isArray(detail)) {
+    return MANAGEMENT_FALLBACK[field]
+  }
+
+  const messages: string[] = []
+  let sawField = false
+  for (const item of detail) {
+    if (!item || typeof item !== "object") {
+      continue
+    }
+    const record = item as Record<string, unknown>
+    const loc = Array.isArray(record.loc) ? record.loc : []
+    if (loc.includes(field)) {
+      sawField = true
+    }
+    if (typeof record.msg === "string" && record.msg.trim()) {
+      messages.push(record.msg.trim())
+    }
+    if (
+      record.type === "string_too_long" &&
+      (field === "clarification_note" || loc.includes("clarification_note"))
+    ) {
+      return "Internal clarification note must be 2000 characters or fewer."
+    }
+  }
+
+  const combined = messages.join(" ")
+  if (field === "clarification_note" && /2000|at most \d+ characters/i.test(combined)) {
+    return "Internal clarification note must be 2000 characters or fewer."
+  }
+  if (field === "assigned_to" && (sawField || messages.length > 0)) {
+    return MANAGEMENT_FALLBACK.assigned_to
+  }
+  if (field === "status" && (sawField || messages.length > 0)) {
+    return MANAGEMENT_FALLBACK.status
+  }
+  if (field === "clarification_note" && messages.length > 0) {
+    return messages.map((message) => message.replace(/^Value error,\s*/i, "")).join(" ")
+  }
+  return MANAGEMENT_FALLBACK[field]
+}
+
+function readableManagementDetail(detail: string, field: ManagementField): string {
+  if (field === "clarification_note" && /2000|at most/i.test(detail)) {
+    return "Internal clarification note must be 2000 characters or fewer."
+  }
+  return detail
 }
 
 export function validateRequestForm(values: RequestFormValues): FieldErrors {
@@ -348,14 +519,58 @@ function isStoredRequest(value: unknown): value is StoredRequest {
     typeof record.id === "number" &&
     Number.isInteger(record.id) &&
     typeof record.status === "string" &&
+    isRequestStatus(record.status) &&
     typeof record.student_name === "string" &&
     typeof record.student_id === "string" &&
     typeof record.student_contact === "string" &&
     typeof record.category === "string" &&
     typeof record.subject === "string" &&
     typeof record.description === "string" &&
+    "assigned_to" in record &&
+    isNullableAssignee(record.assigned_to) &&
+    "clarification_note" in record &&
+    (record.clarification_note === null || typeof record.clarification_note === "string") &&
     typeof record.created_at === "string" &&
     typeof record.updated_at === "string"
+  )
+}
+
+function isNullableAssignee(value: unknown): value is RequestAssignee | null {
+  return value === null || (typeof value === "string" && isRequestAssignee(value))
+}
+
+function isActivityEvent(value: unknown): value is ActivityEvent {
+  if (!value || typeof value !== "object") {
+    return false
+  }
+  const record = value as Record<string, unknown>
+  return (
+    typeof record.id === "number" &&
+    Number.isInteger(record.id) &&
+    typeof record.request_id === "number" &&
+    Number.isInteger(record.request_id) &&
+    typeof record.event_type === "string" &&
+    isActivityEventType(record.event_type) &&
+    "previous_value" in record &&
+    (record.previous_value === null || typeof record.previous_value === "string") &&
+    "new_value" in record &&
+    (record.new_value === null || typeof record.new_value === "string") &&
+    typeof record.actor === "string" &&
+    typeof record.created_at === "string"
+  )
+}
+
+function isActivityResponse(value: unknown): value is ActivityResponse {
+  if (!value || typeof value !== "object") {
+    return false
+  }
+  const record = value as Record<string, unknown>
+  return (
+    Array.isArray(record.items) &&
+    record.items.every(isActivityEvent) &&
+    typeof record.total === "number" &&
+    Number.isInteger(record.total) &&
+    record.total >= 0
   )
 }
 
@@ -549,6 +764,132 @@ export async function getRequest(
   const parsed = await readJson(response)
   if (!isStoredRequest(parsed)) {
     throw new RequestApiError("The request response could not be read.", response.status)
+  }
+  return parsed
+}
+
+function detailFromBody(body: unknown): unknown {
+  if (body && typeof body === "object" && "detail" in body) {
+    return (body as { detail: unknown }).detail
+  }
+  return undefined
+}
+
+async function patchRequest(
+  id: number,
+  action: "assignment" | "note" | "status",
+  body: Record<string, unknown>,
+  field: ManagementField,
+): Promise<StoredRequest> {
+  if (!Number.isInteger(id) || id < 1) {
+    throw new RequestApiError("Request not found", 404)
+  }
+
+  let response: Response
+  try {
+    response = await fetch(`${apiBaseUrl()}/api/requests/${id}/${action}`, {
+      method: "PATCH",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+    })
+  } catch {
+    throw new RequestApiError(
+      "The change could not be sent. Check that the API is running, then try again.",
+      null,
+    )
+  }
+
+  if (response.status === 404) {
+    throw new RequestApiError("Request not found", 404)
+  }
+  if (response.status === 422) {
+    const detail = managementErrorMessage(detailFromBody(await readJson(response)), field)
+    throw new RequestApiError(detail, 422)
+  }
+  if (!response.ok) {
+    throw new RequestApiError(
+      `The change could not be saved (HTTP ${response.status}).`,
+      response.status,
+    )
+  }
+
+  const parsed = await readJson(response)
+  if (!isStoredRequest(parsed)) {
+    throw new RequestApiError("The server response could not be read.", response.status)
+  }
+  return parsed
+}
+
+export async function updateAssignment(
+  id: number,
+  assignedTo: RequestAssignee | null,
+): Promise<StoredRequest> {
+  return patchRequest(id, "assignment", { assigned_to: assignedTo }, "assigned_to")
+}
+
+export async function updateStatus(id: number, status: RequestStatus): Promise<StoredRequest> {
+  return patchRequest(id, "status", { status }, "status")
+}
+
+export async function updateNote(
+  id: number,
+  clarificationNote: string | null,
+): Promise<StoredRequest> {
+  if (clarificationNote != null && noteExceedsLimit(clarificationNote)) {
+    throw new RequestApiError(
+      "Internal clarification note must be 2000 characters or fewer.",
+      null,
+    )
+  }
+  return patchRequest(
+    id,
+    "note",
+    { clarification_note: normalizeClarificationNote(clarificationNote) },
+    "clarification_note",
+  )
+}
+
+export async function getActivity(
+  id: number,
+  signal?: AbortSignal,
+): Promise<ActivityResponse> {
+  if (!Number.isInteger(id) || id < 1) {
+    throw new RequestApiError("Request not found", 404)
+  }
+
+  let response: Response
+  try {
+    response = await fetch(`${apiBaseUrl()}/api/requests/${id}/activity`, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      signal,
+    })
+  } catch (error) {
+    if (isAbortError(error)) {
+      throw error
+    }
+    throw new RequestApiError(
+      "Activity could not be loaded. Check that the API is running, then try again.",
+      null,
+    )
+  }
+
+  if (response.status === 404) {
+    throw new RequestApiError("Request not found", 404)
+  }
+  if (!response.ok) {
+    throw new RequestApiError(
+      `Activity could not be loaded (HTTP ${response.status}).`,
+      response.status,
+    )
+  }
+
+  const parsed = await readJson(response)
+  if (!isActivityResponse(parsed)) {
+    throw new RequestApiError("The activity response could not be read.", response.status)
   }
   return parsed
 }

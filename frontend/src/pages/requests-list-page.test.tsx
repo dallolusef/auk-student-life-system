@@ -23,6 +23,8 @@ function stored(overrides: Partial<StoredRequest> = {}): StoredRequest {
     subject: "Question about a campus club fair",
     description: "Full fictional description that must stay off the list.",
     status: "New",
+    assigned_to: null,
+    clarification_note: null,
     created_at: "2026-11-09T10:12:01.313455Z",
     updated_at: "2026-11-09T11:15:00.000000Z",
     ...overrides,
@@ -98,6 +100,7 @@ describe("Requests list", () => {
       "Student name",
       "Category",
       "Status",
+      "Assigned To",
       "Created",
     ])
     expect(screen.getAllByText("Question about a campus club fair").length).toBeGreaterThan(0)
@@ -327,6 +330,9 @@ describe("Requests list", () => {
   it("opens the request detail from a row", async () => {
     const user = userEvent.setup()
     installFetch((url) => {
+      if (url.includes("/activity")) {
+        return jsonResponse({ items: [], total: 0 })
+      }
       if (/\/api\/requests\/\d+/.test(url)) {
         return jsonResponse(stored())
       }
@@ -345,5 +351,23 @@ describe("Requests list", () => {
       "href",
       "/requests?q=fair",
     )
+  })
+
+  it("shows the assignee, or Unassigned when it is null", async () => {
+    installFetch(() =>
+      jsonResponse(
+        listBody([
+          stored({ id: 1, subject: "Assigned row", assigned_to: "Mohammed" }),
+          stored({ id: 2, subject: "Open row", assigned_to: null }),
+        ]),
+      ),
+    )
+    renderApp("/requests")
+    expect(await screen.findByRole("columnheader", { name: "Assigned To" })).toBeInTheDocument()
+    expect(screen.getAllByText("Mohammed").length).toBeGreaterThan(0)
+    expect(screen.getAllByText("Unassigned").length).toBeGreaterThan(0)
+    expect(screen.getAllByText("Assigned row").length).toBeGreaterThan(0)
+    expect(screen.getAllByText("Open row").length).toBeGreaterThan(0)
+    expect(screen.queryByText("fictional.student@example.test")).not.toBeInTheDocument()
   })
 })

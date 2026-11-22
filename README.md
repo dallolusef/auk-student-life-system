@@ -2,7 +2,7 @@
 
 University demo prototype (target April 2027) for recording unresolved student inquiries, assigning responsibility, tracking progress and follow-ups, and supporting management reporting.
 
-**Milestone 0.** Phase A is the local React shell, `GET /api/health`, and SQLite initialization. Phase B1 adds the `requests` table and the request API on that same SQLite file. Phase B2 adds the Create Request page. Phase B3 adds the request list, search, filters, and a read-only request page. Phase C1 adds assignment, one clarification note, status changes, and an activity history on the API. The screens do not call those mutation routes yet. The app does not record follow-ups, authenticate, or enforce roles. All labels and sample records are fictional. There is no real university data and no deployment.
+**Milestone 0.** Phase A is the local React shell, `GET /api/health`, and SQLite initialization. Phase B1 adds the `requests` table and the request API on that same SQLite file. Phase B2 adds the Create Request page. Phase B3 adds the request list, search, filters, and a request page. Phase C1 adds assignment, one clarification note, status changes, and an activity history on the API. Phase C2 calls those routes from the request page and shows the assignee on the list. The app does not record follow-ups, authenticate, or enforce roles. All labels and sample records are fictional. There is no real university data and no deployment.
 
 Verification for this phase was done on **Linux** (Ubuntu, Python 3.12.3, Node.js v22.23.4, npm 10.9.9). The commands below are the macOS Apple Silicon startup path. They were not run on a Mac.
 
@@ -87,7 +87,7 @@ The browser posts only these six fields to `POST /api/requests`: `student_name`,
 
 ## Browse requests
 
-Open http://127.0.0.1:5173/requests, or choose **Requests** in the sidebar. The list is newest first. Each row shows the request ID, subject, student name, category, status, and created date. Contact and description stay on the request page. That is a display choice, not a permission check: the API still returns the full record.
+Open http://127.0.0.1:5173/requests, or choose **Requests** in the sidebar. The list is newest first. Each row shows the request ID, subject, student name, category, status, assignee, and created date. An empty assignee is shown as **Unassigned**. Contact, description, and the clarification note stay off the list. That is a display choice, not a permission check: the API still returns the full record, including the note.
 
 Search matches subject, student name, or student ID. Category and status narrow the same page. **Previous** and **Next** move through pages of 20. The line under the list reads `Showing X–Y of Z`. At a narrow width the rows become cards. Choose a row to open `/requests/<id>`. **Back to requests** returns to the list, including the search you had open when you came from that list.
 
@@ -105,6 +105,34 @@ Example: http://127.0.0.1:5173/requests?q=000123&category=Clubs%20%26%20Organiza
 Refresh keeps those filters. The browser back and forward buttons move between them. A search string can show up in dev-server logs, so keep using fictional values.
 
 `/requests/abc` and any other non-numeric id show **Request not found** without calling the API. A numeric id that is not in the database shows the same message from HTTP 404.
+
+## Manage a request (Phase C2)
+
+Open a row. The record itself is unchanged. Under it, **Request Management** edits three things, each with its own **Save** button:
+
+- **Assigned To** is Unassigned, or one of Hessa, Fay, Zainah Zakarneh, Anas, Mohammed, and Nouriah. Unassigned sends `null`. After a successful save, the page shows the request returned by `PATCH /api/requests/{id}/assignment`, including status. Assigning an unassigned **New** request therefore shows **In Progress** immediately. Reassigning leaves the status as the response reports it.
+- **Request Status** is one of the five statuses. **Save status** calls `PATCH /api/requests/{id}/status` and shows the returned status.
+- **Internal Clarification Note** is optional. The counter is `length / 2000`. A longer value cannot be saved. **Save note** trims the text and sends `null` when the remainder is blank. **Clear note** sends `null`. The help text says the note is intended for Student Life employees and is not access-controlled in this demo. The API does not check who the caller is.
+
+The controls disable and show a pending label while a save is in flight. Success and error text is in an `aria-live` region. A 422 body is turned into a short message. A network failure or HTTP 404 is shown the same way. Typed note text stays in the field when a save fails. Saving assignment or status does not replace an unsaved note.
+
+**Activity History** loads `GET /api/requests/{id}/activity` and lists it oldest first. Each row has a short description, the previous value when there is one, the new value when there is one, and the UTC timestamp used on the rest of the page. `demo-system` is labeled **Recorded by demo system**. The note text is not in this list. A successful save refreshes the activity list once. The request itself is taken from the PATCH response and is not fetched again.
+
+The sidebar badge reads **Phase C2**.
+
+### Manual check
+
+Use fictional values only. Start the backend and the frontend as above.
+
+1. Create two requests from **Create Request**.
+2. Open **Requests**. Confirm one column, or on a narrow window one card field, says **Assigned To** and both rows say **Unassigned**. Search, category, status, and previous/next still work.
+3. Open the first request. In **Assigned To**, choose **Hessa** and **Save assignment**. The status badges and **Request Status** become **In Progress**. **Activity History** gains an assignment row and a status row. The actor line says **Recorded by demo system**.
+4. Choose **Nouriah** and save again. The status stays **In Progress**. The new activity row reads **Reassigned from Hessa to Nouriah**.
+5. Type an internal note and **Save note**. The counter moves. The note remains in the textarea. It does not appear in **Activity History**.
+6. Change **Request Status** to **Resolved** and save. The badges update. The note text is still in the textarea.
+7. **Clear note**. The textarea is empty and the stored note is null.
+8. Stop the API and try to save. The error stays on the page and the textarea keeps what you typed. Start the API again before the next check.
+9. Open `/requests/99999` and confirm **Request not found**.
 
 ## Tests and production build
 
@@ -294,4 +322,4 @@ On the Linux check, assigning `Hessa` to a new unassigned request returned `"sta
 
 ## Scope
 
-Phase A is the shell, health endpoint, and SQLite initialization. Phase B1 is the request table and the create, list, and detail endpoints. Phase B2 is the Create Request page. Phase B3 is the request list, search, filters, and read-only detail page. Phase C1 is the assignment, note, status, and activity API. Follow-ups, reports, roles, and authentication are not in this phase. The Phase C1 routes must be protected before any deployment. See `docs/DECISIONS.md` and `HANDOFF.md`.
+Phase A is the shell, health endpoint, and SQLite initialization. Phase B1 is the request table and the create, list, and detail endpoints. Phase B2 is the Create Request page. Phase B3 is the request list, search, filters, and detail page. Phase C1 is the assignment, note, status, and activity API. Phase C2 is the request-management screen and the assignee column on the list. Follow-ups, reports, roles, and authentication are not in this phase. The Phase C1 routes must be protected before any deployment. The note field on the screen does not make that note private. See `docs/DECISIONS.md` and `HANDOFF.md`.

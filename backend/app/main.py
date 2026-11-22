@@ -1,8 +1,9 @@
 """FastAPI application for Milestone 0.
 
 ``GET /api/health`` reports process and SQLite status. ``/api/requests``
-creates, lists, and fetches student requests. There is no authentication
-and no status transition.
+creates, lists, and fetches student requests, and the Phase C1 routes
+assign, annotate, and change status. There is no authentication. Those
+mutation routes are a local demo only.
 """
 
 from contextlib import asynccontextmanager
@@ -30,7 +31,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=get_cors_origins(),
     allow_credentials=True,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
     allow_headers=["*"],
 )
 

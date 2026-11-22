@@ -114,6 +114,8 @@ def test_create_request_returns_201() -> None:
     assert response.status_code == 201
     assert response.headers["content-type"].startswith("application/json")
     assert response.headers["access-control-allow-origin"] == "http://127.0.0.1:5173"
+    # Phase C1 adds assigned_to and clarification_note to RequestRead.
+    # Both are server-owned and null until a mutation route sets them.
     assert set(body) == {
         "id",
         "student_name",
@@ -123,9 +125,13 @@ def test_create_request_returns_201() -> None:
         "subject",
         "description",
         "status",
+        "assigned_to",
+        "clarification_note",
         "created_at",
         "updated_at",
     }
+    assert body["assigned_to"] is None
+    assert body["clarification_note"] is None
     assert isinstance(body["id"], int)
     assert body["id"] >= 1
     assert body["student_name"] == "Fictional Student"

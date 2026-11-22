@@ -1,6 +1,6 @@
 # Technical decisions (Milestone 0)
 
-Phase A decisions follow. Phase B1, the `requests` table and API, is at the end of this file. Where they differ, Phase B1 is the current behavior.
+Phase A decisions follow. Later phases are at the end of this file. Where they differ, Phase C1 is the current behavior.
 
 ## Stack
 
@@ -161,4 +161,40 @@ The list payload can stay a full record until that sign-in work. After authentic
 
 Search text is stored in the page URL (`q`). Browsers, the dev server, and proxies can write that query string to logs. Do not type real student names or identifiers into it.
 
-Ownership and assignment columns are not in this phase. Adding them later needs a non-destructive migration tool, such as Alembic. `init_db()` and `create_all` must not be used to drop or rewrite the existing `requests` table. `PRAGMA user_version` is still not a schema version.
+Ownership and assignment columns were not in Phase B3. That note expected a later tool such as Alembic, and `PRAGMA user_version` was still reset to 0. Phase C1 adds the columns with a small runner instead. See below.
+
+## Phase C1 — assignment, note, status, and activity
+
+### Why there is no Alembic
+
+The change is two nullable columns, one new table, and a backfill on the existing SQLite file. A versioned runner in `backend/app/migrate.py` does that with the standard library and SQLAlchemy, which are already dependencies. Alembic would add a package and a revision directory for a single step. It was not added.
+
+`create_all` still creates a missing table. It does not alter `requests`. The runner checks `PRAGMA table_info` and runs `ALTER TABLE requests ADD COLUMN` only when `assigned_to` or `clarification_note` is absent. It creates `request_events` only when that table is absent, using the same SQLAlchemy table the model uses. It never drops or rebuilds `requests`.
+
+`PRAGMA user_version` is the schema marker. Version 1 means this step has been applied. Phase B1 set the pragma to 0 on every `init_db()` call, so 0 means "not stamped", not "already current". The runner still inspects the columns. A file that already has them is not altered again. The reset to 0 has been removed. When the pragma is already 1 it is not written again.
+
+The column adds, the table create, the backfill, and the pragma update share one transaction. `create_all` commits before that transaction. On an old file it may create `request_events` first. If the process stops before the column add, the next startup sees the missing columns and finishes. Startup writes a sibling copy, `<stem>.c1-premigration-<UTC timestamp>.db`, only when the file is still the pre-C1 shape, using SQLite's backup API. The original is not deleted. A fresh file and an already migrated file are not copied, so a second server start does not keep making copies.
+
+`ALTER TABLE` can only append columns. A migrated file therefore lists `assigned_to` and `clarification_note` after `updated_at`. A database created fresh lists them in model order, before the timestamps. Names, declared types, and nullability match. Fresh databases get the allow-list and the 2000-character limit as named table `CHECK`s. A migrated database keeps its original named checks and gets the same rules as column `CHECK`s, because SQLite cannot add a table constraint later. Both reject an unknown assignee and a note longer than 2000 characters. Changing the demo names later needs a new schema version. The `CHECK` written by `ALTER TABLE` does not update itself.
+
+### No-op rules
+
+A PATCH that stores the value already on the row does not insert an event and does not change `updated_at`. That includes `assigned_to: null` when the request is already unassigned, the same status, and a note that is unchanged after trimming. Empty and whitespace-only notes are stored as null, so a blank note on a request that already has a null note is the same no-op.
+
+Assigning a request that is unassigned and `New` saves the assignee and sets `In Progress` in that same transaction. It writes `assignment_changed` and then `status_changed`, both with one timestamp. Ordering is `created_at`, then `id`, so the assignment row comes first when the times match. Reassignment updates `assigned_to` only. It keeps the status and the note. Clearing the assignee keeps the status and writes an assignment event whose `new_value` is null. No status other than `New` is changed automatically, and `New` changes only in the unassigned-to-assigned case. There is no other transition matrix. `Resolved` does not require a note.
+
+`POST /api/requests` still accepts only the six Phase B1 fields. `assigned_to`, `clarification_note`, and `status` are extra fields and are HTTP 422.
+
+### Activity and the demo actor
+
+`request_events` is append-only. The API has no update or delete route for it. `GET /api/requests/{id}/activity` returns `{"items", "total"}` for the whole history, oldest first. This phase does not page it.
+
+Event types are `created`, `assignment_changed`, and `status_changed`. A `created` event stores `previous_value` null and `new_value` `"New"`. The backfill uses the request's `created_at`, actor `demo-system`, and `new_value` `"New"`, because the pre-C1 API could only insert that status. A request that already has a `created` event is skipped. A row inserted outside the API receives one on the next `init_db()`.
+
+Note edits are not recorded. There is no note event type, so the activity payload cannot contain the clarification text. The note remains a column on the request, and create, list, and detail return it inside `RequestRead`. `q` does not search that column. Hiding it from students has to be a server rule once roles exist. The list screen's choice to hide contact and description is still not access control, and the note is now another field those responses include.
+
+`actor` is the constant `demo-system` on every row, including the backfill. A `CHECK` allows only that value. It labels the demo process. It is not an authenticated identity, and it must not be treated as one when Entra ID is added.
+
+### These routes are not protected
+
+The PATCH routes and the activity route are demo-only. Nothing checks who the caller is. Staff-only access is not enforced. Before any deployment, Microsoft Entra ID sign-in and server-side role checks have to sit in front of assignment, the note, status changes, and activity. The browser cannot be the place that rule lives. The demo assignee strings must not be turned into a stand-in for those accounts.

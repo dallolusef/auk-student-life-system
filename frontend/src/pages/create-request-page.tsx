@@ -10,6 +10,7 @@ import {
   UserRoundIcon,
 } from "lucide-react"
 
+import { useAuth } from "@/components/auth-state"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import {
@@ -50,7 +51,7 @@ import {
   type FieldErrors,
   type RequestField,
   type RequestFormValues,
-  type StoredRequest,
+  type RoleRequest,
 } from "@/lib/requests"
 
 const CATEGORY_ITEMS = REQUEST_CATEGORIES.map((category) => ({
@@ -68,11 +69,13 @@ const TEXT_FIELDS = [
 type TextFieldName = (typeof TEXT_FIELDS)[number]
 
 export function CreateRequestPage() {
+  const { user } = useAuth()
+  const role = user?.role
   const [values, setValues] = useState<RequestFormValues>(EMPTY_REQUEST_FORM)
   const [errors, setErrors] = useState<FieldErrors>({})
   const [formError, setFormError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
-  const [result, setResult] = useState<StoredRequest | null>(null)
+  const [result, setResult] = useState<RoleRequest | null>(null)
   const submitLock = useRef(false)
   const successRef = useRef<HTMLDivElement>(null)
   const locked = submitting || result !== null
@@ -134,6 +137,9 @@ export function CreateRequestPage() {
       const created = await createRequest(toCreatePayload(values))
       setResult(created)
     } catch (error: unknown) {
+      if (error instanceof RequestSubmissionError && error.status === 401) {
+        return
+      }
       if (error instanceof RequestSubmissionError) {
         setErrors(error.fieldErrors)
         setFormError(error.message)
@@ -159,9 +165,9 @@ export function CreateRequestPage() {
           Create Request
         </h1>
         <p className="max-w-2xl text-sm text-muted-foreground">
-          Record one fictional student inquiry. The request is saved with
-          status New. This page does not assign it or change that status.
-          Open Requests to see what has been saved.
+          {role === "student"
+            ? "Submit one fictional inquiry. The server attaches it to your account and saves it as New. This page does not assign it."
+            : "Record one fictional student inquiry as unowned intake. The request is saved with status New. This page does not assign it. Open Requests to see what has been saved."}
         </p>
       </div>
 
@@ -348,8 +354,8 @@ export function CreateRequestPage() {
           >
             <p className="text-sm text-muted-foreground">
               This prototype stores submissions in the local database for the
-              demo. Do not enter real student information. There is no
-              sign-in in this phase, and nothing here is a university record.
+              demo. Do not enter real student information. Nothing here is a
+              university record. The server decides who owns the new row.
             </p>
           </SideCard>
         </aside>

@@ -12,7 +12,7 @@ describe("existing shell", () => {
   it("shows the dashboard and a connected health indicator", async () => {
     renderApp("/")
     expect(screen.getByRole("heading", { level: 1, name: "Dashboard" })).toBeInTheDocument()
-    expect(screen.getAllByText("Phase C2").length).toBeGreaterThan(0)
+    expect(screen.getAllByText("Phase D1B").length).toBeGreaterThan(0)
     expect(await screen.findByText("Database ok")).toBeInTheDocument()
     expect(screen.getAllByText("Connected").length).toBeGreaterThan(0)
     expect(screen.getByText("sqlite")).toBeInTheDocument()

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 
+import { bindApiSession } from "@/lib/api"
 import {
   CLARIFICATION_NOTE_MAX_LENGTH,
   EMPTY_REQUEST_FORM,
@@ -10,11 +11,17 @@ import {
   describeActivityEvent,
   fieldErrorsFromDetail,
   formatAssignee,
+  createRequest,
   getActivity,
   getRequest,
+  hasAssignment,
+  isStaffRequest,
+  listRequests,
   managementErrorMessage,
+  parseActivityEvent,
   parseRequestId,
   parseRequestListParams,
+  parseRoleRequest,
   toCreatePayload,
   updateAssignment,
   updateNote,
@@ -163,6 +170,8 @@ const apiRequest = {
   description: "Fictional description.",
   status: "New",
   assigned_to: null,
+  assignee_display_name: null,
+  owner_user_id: null,
   clarification_note: null,
   created_at: "2026-11-09T10:12:01.313455Z",
   updated_at: "2026-11-09T10:12:01.313455Z",
@@ -256,6 +265,11 @@ describe("request management client", () => {
   })
 
   it("patches assignment, status, and note, and rejects an over-long note locally", async () => {
+    bindApiSession({
+      csrfToken: "csrf-test-token",
+      role: "staff",
+      onUnauthorized: () => {},
+    })
     const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body)) as Record<string, unknown>
       if ("assigned_to" in body) {
@@ -273,17 +287,25 @@ describe("request management client", () => {
     vi.stubGlobal("fetch", fetchMock)
 
     const assigned = await updateAssignment(4, "Hessa")
+    if (!hasAssignment(assigned)) {
+      throw new Error("expected assignment fields")
+    }
     expect(assigned.assigned_to).toBe("Hessa")
     expect(assigned.status).toBe("In Progress")
     expect(fetchMock).toHaveBeenCalledWith(
       "/api/requests/4/assignment",
       expect.objectContaining({
         method: "PATCH",
+        credentials: "include",
+        headers: expect.objectContaining({ "X-CSRF-Token": "csrf-test-token" }),
         body: JSON.stringify({ assigned_to: "Hessa" }),
       }),
     )
 
     const cleared = await updateAssignment(4, null)
+    if (!hasAssignment(cleared)) {
+      throw new Error("expected assignment fields")
+    }
     expect(cleared.assigned_to).toBeNull()
     expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({ assigned_to: null })
 
@@ -292,12 +314,18 @@ describe("request management client", () => {
     expect(JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body))).toEqual({ status: "Resolved" })
 
     const noted = await updateNote(4, "  Fictional staff note  ")
+    if (!isStaffRequest(noted)) {
+      throw new Error("expected a staff request")
+    }
     expect(noted.clarification_note).toBe("Fictional staff note")
     expect(JSON.parse(String(fetchMock.mock.calls[3]?.[1]?.body))).toEqual({
       clarification_note: "Fictional staff note",
     })
 
     const blank = await updateNote(4, "   ")
+    if (!isStaffRequest(blank)) {
+      throw new Error("expected a staff request")
+    }
     expect(blank.clarification_note).toBeNull()
     expect(JSON.parse(String(fetchMock.mock.calls[4]?.[1]?.body))).toEqual({
       clarification_note: null,
@@ -355,6 +383,8 @@ describe("request management client", () => {
               previous_value: null,
               new_value: "New",
               actor: "demo-system",
+              actor_type: "system",
+              actor_user_id: null,
               created_at: apiRequest.created_at,
             },
           ],
@@ -363,5 +393,163 @@ describe("request management client", () => {
       ),
     )
     await expect(getActivity(4)).resolves.toMatchObject({ total: 1 })
+  })
+
+  it("sends the CSRF header on every mutation and omits it on GET", async () => {
+    bindApiSession({
+      csrfToken: "csrf-test-token",
+      role: "staff",
+      onUnauthorized: () => {},
+    })
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const method = (init?.method ?? "GET").toUpperCase()
+      if (method === "GET") {
+        const url = String(_input)
+        if (url.includes("/activity")) {
+          return json({ items: [], total: 0 })
+        }
+        if (/\/api\/requests\/\d+$/.test(url)) {
+          return json(apiRequest)
+        }
+        return json({ items: [apiRequest], total: 1, limit: 20, offset: 0 })
+      }
+      return json({
+        ...apiRequest,
+        clarification_note: "Note",
+        assigned_to: "Fay",
+        status: "Pending",
+      })
+    })
+    vi.stubGlobal("fetch", fetchMock)
+
+    await listRequests()
+    await getRequest(4)
+    await getActivity(4)
+    await updateAssignment(4, "Fay")
+    await updateStatus(4, "Pending")
+    await updateNote(4, "Note")
+    await createRequest({
+      student_name: "Fictional Student",
+      student_id: "00012345",
+      student_contact: "fictional.student@example.test",
+      category: "General Student Life Inquiries",
+      subject: "Question about a campus club fair",
+      description: "Fictional description.",
+    })
+
+    expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(7)
+    for (const call of fetchMock.mock.calls) {
+      const init = call[1] as RequestInit
+      const method = (init.method ?? "GET").toUpperCase()
+      const headers = init.headers as Record<string, string>
+      expect(init.credentials).toBe("include")
+      if (method === "GET") {
+        expect(headers["X-CSRF-Token"]).toBeUndefined()
+      } else {
+        expect(headers["X-CSRF-Token"]).toBe("csrf-test-token")
+      }
+    }
+  })
+
+  it("clears the session hook on an authenticated 401", async () => {
+    const onUnauthorized = vi.fn()
+    bindApiSession({ csrfToken: "csrf-test-token", role: "staff", onUnauthorized })
+    vi.stubGlobal("fetch", vi.fn(async () => json({ detail: "Not authenticated." }, 401)))
+    await expect(getRequest(4)).rejects.toMatchObject({ status: 401 })
+    expect(onUnauthorized).toHaveBeenCalledTimes(1)
+  })
+})
+
+const requestCore = {
+  id: 4,
+  student_name: "Fictional Student",
+  student_id: "00012345",
+  student_contact: "fictional.student@example.test",
+  category: "General Student Life Inquiries",
+  subject: "Question about a campus club fair",
+  description: "Fictional description.",
+  status: "New",
+  created_at: "2026-11-09T10:12:01.313455Z",
+  updated_at: "2026-11-09T10:12:01.313455Z",
+}
+
+describe("role-specific response shapes", () => {
+  it("accepts each role's request schema and does not invent missing fields", () => {
+    const staff = {
+      ...requestCore,
+      assigned_to: "Hessa",
+      assignee_display_name: "Hessa Demo",
+      owner_user_id: null,
+      clarification_note: "Staff note",
+    }
+    const employee = {
+      ...requestCore,
+      assigned_to: "Hessa",
+      assignee_display_name: "Hessa Demo",
+      owner_user_id: 2,
+    }
+    const student = { ...requestCore }
+
+    expect(parseRoleRequest(staff, "staff")).toEqual(staff)
+    expect(parseRoleRequest(employee, "student_employee")).toEqual(employee)
+    expect(parseRoleRequest(student, "student")).toEqual(student)
+    expect(parseRoleRequest(employee, "student_employee")).not.toHaveProperty("clarification_note")
+    expect(parseRoleRequest(student, "student")).not.toHaveProperty("assigned_to")
+    expect(parseRoleRequest(student, "student")).not.toHaveProperty("assignee_display_name")
+    expect(parseRoleRequest(student, "student")).not.toHaveProperty("owner_user_id")
+    expect(parseRoleRequest(student, "student")).not.toHaveProperty("clarification_note")
+
+    expect(parseRoleRequest({ ...requestCore, assigned_to: null, clarification_note: null }, "staff")).toBeNull()
+    expect(parseRoleRequest({ ...employee, clarification_note: null }, "student_employee")).toBeNull()
+    expect(parseRoleRequest({ ...student, assigned_to: "Hessa" }, "student")).toBeNull()
+  })
+
+  it("accepts each role's activity schema and does not invent actor fields", () => {
+    const base = {
+      id: 1,
+      request_id: 4,
+      previous_value: null,
+      new_value: "New",
+      created_at: requestCore.created_at,
+    }
+    const staff = {
+      ...base,
+      event_type: "created",
+      actor: "demo-system",
+      actor_type: "system",
+      actor_user_id: null,
+    }
+    const employee = {
+      ...base,
+      event_type: "assignment_changed",
+      previous_value: null,
+      new_value: "Hessa",
+      actor: "samira.employee.demo",
+      actor_type: "user",
+    }
+    const student = {
+      ...base,
+      event_type: "status_changed",
+      previous_value: "New",
+      new_value: "In Progress",
+    }
+
+    expect(parseActivityEvent(staff, "staff")).toEqual(staff)
+    expect(parseActivityEvent(employee, "student_employee")).toEqual(employee)
+    expect(parseActivityEvent(employee, "student_employee")).not.toHaveProperty("actor_user_id")
+    expect(parseActivityEvent(student, "student")).toEqual(student)
+    expect(parseActivityEvent(student, "student")).not.toHaveProperty("actor")
+    expect(parseActivityEvent(student, "student")).not.toHaveProperty("actor_type")
+    expect(parseActivityEvent(student, "student")).not.toHaveProperty("actor_user_id")
+
+    expect(parseActivityEvent({ ...employee, actor_user_id: 8 }, "student_employee")).toBeNull()
+    expect(parseActivityEvent(employee, "staff")).toBeNull()
+    expect(parseActivityEvent({ ...student, actor: "demo-system" }, "student")).toBeNull()
+    expect(
+      parseActivityEvent(
+        { ...student, event_type: "assignment_changed", new_value: "Hessa" },
+        "student",
+      ),
+    ).toBeNull()
   })
 })

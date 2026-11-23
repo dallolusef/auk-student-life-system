@@ -1,6 +1,107 @@
 # Handoff — Milestone 0
 
-Phase D1A is the latest slice: backend sessions and role checks. The Phase C2 frontend is unchanged. Phase C2, Phase C1, Phase B3, Phase B2, Phase B1, and Phase A evidence are kept below. Verification for every phase was done on **Linux**, not macOS.
+Phase D1B is the latest slice: frontend sign-in and role portals on the merged Phase D1A API. `backend/` was not modified. Phase D1A, Phase C2, Phase C1, Phase B3, Phase B2, Phase B1, and Phase A evidence are kept below. Verification for every phase was done on **Linux**, not macOS.
+
+## Phase D1B — frontend authentication and role-based portals
+
+Date: 23 November 2026. Branch: `feature/d1b-frontend-auth`, created from `365fc8e350d079d7502718b8b2565b92433d312e` (`origin/main`, merge of PR #7). Verification environment: **Linux** only (kernel 6.12.113+, x86_64, Python 3.12.3, Node.js v22.23.4, npm 10.9.9). Not run on macOS.
+
+Phase D1B adds a login page, an in-memory session, and staff, student-employee, and student views of the existing request screens. It does not modify `backend/`. It does not merge to `main`.
+
+### What is done
+
+- `AuthProvider` restores the session with `GET /api/auth/me` and shows **Checking your session** until that call finishes. Login posts `{"username","password"}`. Logout posts `POST /api/auth/logout` with `X-CSRF-Token`, then clears memory and returns to `/login`.
+- `frontend/src/lib/api.ts` is the only `fetch`. It sends `credentials: "include"`. Unsafe methods attach `X-CSRF-Token` from memory. GET does not. An HTTP 401 on an authenticated call clears the session and opens `/login` with **Your session has expired. Sign in again.** Login and the initial `/me` check do not use that message.
+- The CSRF token and the account object stay in React state and a module variable. Nothing is written to `localStorage` or `sessionStorage`. Passwords are not logged and are not shown on the page.
+- Request and activity parsers accept the staff, student-employee, and student JSON shapes and copy only the keys that shape includes. A missing note or assignee is not filled in. The pages render from that result and from the role: staff keep assignment, status, the note, and actor lines; student employees keep the queue and assignment; students get **My requests**, create, status, and activity without an assignee, an actor, or a note.
+- Wrong-role routes render **Not permitted**. HTTP 403 does the same. HTTP 404 stays **Request not found**. The sidebar badge reads **Phase D1B**.
+
+### Verification evidence
+
+Commands were run from this Linux machine.
+
+`cd frontend && npm ci && npm test`
+
+`npm ci` added 346 packages and reported 4 moderate vulnerabilities.
+
+```text
+Test Files  6 passed (6)
+     Tests  73 passed (73)
+  Duration  5.15s
+```
+
+The previous 55 frontend tests still pass, including create, list, detail, assignment, status, the note, and activity. The new tests cover login, invalid credentials, a network failure, session restoration from `/api/auth/me`, logout with the CSRF header, the unauthenticated redirect and return path, a mid-session 401, staff and student-employee and student navigation, 403 and 404, role-specific parsers that do not add missing fields, the CSRF header on mutations and its absence on GET, and the absence of web-storage writes.
+
+`cd frontend && npm run lint` exited 0. oxlint reported the same five pre-existing warnings (`button.tsx`, `badge.tsx`, `use-mobile.ts`, `health-context.tsx`, `sidebar.tsx`). No new warning.
+
+`cd frontend && npm run build` exited 0. `tsc -b` passed. Vite 8.3.6 transformed 2404 modules and built in 412ms. The JS chunk is 550.74 kB (gzip 174.08 kB). Vite warned that the chunk is over 500 kB. The CSS chunk is 73.25 kB.
+
+`cd backend && .venv/bin/python -m pytest -o addopts= -q`
+
+This image needed the `python3.12-venv` package before `python3 -m venv` could create `.venv`. After that, pip installed the pinned requirements and pytest reported:
+
+```text
+134 passed in 15.54s
+```
+
+That is the Phase D1A suite, unchanged. `git diff --stat origin/main -- backend` has no output.
+
+Live check, still Linux. A new SQLite file was created with `DATABASE_URL` pointed at `backend/data/d1b-live.db`. `python -m app.seed_demo_accounts` created 9 accounts. `AUK_DEMO_PASSWORD` was set, so the command did not print a password. Uvicorn served `http://127.0.0.1:8000` and `npm run dev` served `http://127.0.0.1:5173` with the same-origin `/api` proxy. Headless Chrome signed in as `hessa.demo`, `samira.employee.demo`, and `layla.student.demo`. Staff created fictional request 1 and opened it (assignment, status, and the staff note were on the page, and activity said **Recorded by** without the raw `demo-system` string). The student employee opened that same request and saw assignment only. The student dashboard showed **My requests** and no Reports link. The student created fictional request 2 and the details page had status and activity, with no assignee, actor, note, or **Request Management**. A student `GET` of request 1 was HTTP 404. Screenshots:
+
+- `/opt/cursor/artifacts/d1b-login.png`
+- `/opt/cursor/artifacts/d1b-staff-details.png`
+- `/opt/cursor/artifacts/d1b-student-employee-details.png`
+- `/opt/cursor/artifacts/d1b-student-dashboard.png`
+- `/opt/cursor/artifacts/d1b-student-details.png`
+
+No password is in those images. The two fictional rows are in the gitignored SQLite file only.
+
+### How to test this on macOS
+
+These steps were not run on a Mac.
+
+1. Install Python 3.12 and Node.js 22 with Homebrew, as in `README.md`, and put them on `PATH`.
+2. From the repository root, in terminal 1:
+
+```bash
+cd backend
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+export AUK_DEMO_PASSWORD='use-a-throwaway-local-value'
+python -m app.seed_demo_accounts
+uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+3. In terminal 2:
+
+```bash
+cd frontend
+npm ci
+npm test
+npm run lint
+npm run build
+npm run dev
+```
+
+4. Open http://127.0.0.1:5173/ and sign in as `hessa.demo` with the throwaway password. Confirm the display name and **Staff**, create a fictional request, assign it, save a note, and change the status. Log out.
+5. Sign in as `samira.employee.demo`. Confirm there is no **Create Request** link. Open a request and confirm assignment is present and status and the note are absent. Log out.
+6. Sign in as `layla.student.demo`. Confirm **My requests**, create a fictional request, and open it. Confirm there is no assignee, no actor line, no note, and no **Request Management**. Open `/reports` and confirm **Not permitted**.
+7. Do not commit the password or paste it into a screenshot.
+
+### Known limitations
+
+- Verified on Linux only. The macOS steps above were not executed here.
+- No Microsoft sign-in, password reset, account administration, or rate limit. Those remain backend limitations from Phase D1A.
+- Refreshing the tab calls `/api/auth/me` again. The CSRF token is not stored in the browser, so a full reload is what restores it.
+- Reports and Settings stay placeholders. This phase does not add follow-ups, meetings, or new categories.
+- oxlint still exits 0 with the five Phase A warnings. `npm ci` reported 4 moderate vulnerabilities. The production JS chunk is still over Vite's 500 kB warning.
+- `backend/` was not modified. `main` was not updated by this branch.
+
+### Next steps (not started)
+
+Follow-ups, reports, and any account-administration UI. Do not start those in this branch.
 
 ## Phase D1A — backend authentication and authorization
 

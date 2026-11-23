@@ -2,7 +2,7 @@
 
 University demo prototype (target April 2027) for recording unresolved student inquiries, assigning responsibility, tracking progress and follow-ups, and supporting management reporting.
 
-**Milestone 0.** Phase A is the local React shell, `GET /api/health`, and SQLite initialization. Phase B1 adds the `requests` table and the request API on that same SQLite file. Phase B2 adds the Create Request page. Phase B3 adds the request list, search, filters, and a request page. Phase C1 adds assignment, one clarification note, status changes, and an activity history on the API. Phase C2 calls those routes from the request page and shows the assignee on the list. Phase D1A adds backend accounts, server-side sessions, and role checks. The Phase C2 frontend does not log in yet, so those screens receive HTTP 401 until a later frontend phase. The app does not record follow-ups or reports. All labels and sample records are fictional. There is no real university data and no deployment.
+**Milestone 0.** Phase A is the local React shell, `GET /api/health`, and SQLite initialization. Phase B1 adds the `requests` table and the request API on that same SQLite file. Phase B2 adds the Create Request page. Phase B3 adds the request list, search, filters, and a request page. Phase C1 adds assignment, one clarification note, status changes, and an activity history on the API. Phase C2 calls those routes from the request page and shows the assignee on the list. Phase D1A adds backend accounts, server-side sessions, and role checks. Phase D1B is the signed-in frontend: a login page, a session restored from `GET /api/auth/me`, and staff, student-employee, and student portals. The app does not record follow-ups or reports. All labels and sample records are fictional. There is no real university data and no deployment.
 
 Verification for this phase was done on **Linux** (Ubuntu, Python 3.12.3, Node.js v22.23.4, npm 10.9.9). The commands below are the macOS Apple Silicon startup path. They were not run on a Mac.
 
@@ -75,13 +75,42 @@ npm run dev
 
 - App: http://127.0.0.1:5173
 
-The dev server proxies `/api` to `http://127.0.0.1:8000`. The shell calls `GET /api/health` and shows Loading, Connected, or Unreachable, including the database status from the JSON body. Health stays public. The Phase C2 pages that call `/api/requests` do not send a session cookie or `X-CSRF-Token`, so those calls are HTTP 401 until a frontend authentication phase exists.
+The dev server proxies `/api` to `http://127.0.0.1:8000`. The shell calls `GET /api/health` and shows Loading, Connected, or Unreachable, including the database status from the JSON body. Health stays public. Every other screen waits for `GET /api/auth/me`. The browser sends the session cookie with `credentials: "include"`. State-changing calls also send `X-CSRF-Token`. That token is kept in memory for the tab. It is not written to `localStorage` or `sessionStorage`.
 
 `frontend/.env.example` documents `VITE_API_BASE_URL` (leave empty to use the proxy) and `DEV_PROXY_TARGET`.
 
+## Sign in (Phase D1B)
+
+Open http://127.0.0.1:5173/. The app shows **Checking your session**, then **Sign in** when no cookie is present. The form asks for a username and a password (`type="password"`). A wrong password, an unknown username, and an inactive account all show **Invalid username or password.** The page does not list demo usernames or passwords.
+
+Create the local demo accounts only when you intend to sign in. From `backend/`, with the virtualenv activated, set `AUK_DEMO_PASSWORD` to a throwaway value so the command does not print a password:
+
+```bash
+export AUK_DEMO_PASSWORD='use-a-throwaway-local-value'
+python -m app.seed_demo_accounts
+```
+
+If `AUK_DEMO_PASSWORD` is unset, the command prints one random password once and marks it `LOCAL-DEVELOPMENT-ONLY`. Do not commit that value. Running the command again does not change existing passwords. The command refuses to run when `AUK_ENV=production` or `AUK_PRODUCTION` is true. Account usernames are in [Authentication](#authentication-phase-d1a).
+
+| Role | After sign-in | Can create | Queue | Assign | Status | Staff note |
+| --- | --- | --- | --- | --- | --- | --- |
+| Staff | Dashboard, Requests, Create Request, Reports | Unowned intake | All rows | Yes | Yes | Read and edit |
+| Student employee | Dashboard and Requests | No | All rows, without the note | Yes | No | No |
+| Student | Dashboard, My requests, Create Request | Owns the new row | Own rows only | No | No | No |
+
+A page the role cannot open shows **Not permitted**. HTTP 403 from the API does the same. HTTP 404 shows **Request not found**, including when a student asks for a row they do not own. A later HTTP 401 clears the session and returns to **Sign in** with **Your session has expired. Sign in again.** **Log out** calls `POST /api/auth/logout` with the CSRF header, then returns to the login page. The shell shows the display name and the role. The sidebar badge reads **Phase D1B**.
+
+### Manual check for the three roles
+
+Use fictional request text only. Start the backend, seed the demo accounts, and start the frontend as above. Sign in once as a staff account, once as `samira.employee.demo`, and once as `layla.student.demo` or `omar.student.demo`. Use the password from the seed command. Do not put that password in a screenshot or a commit.
+
+1. Staff: open **Requests**, create one fictional request, open it, assign **Hessa**, save a staff note, and change the status. Activity includes the actor line. **Log out**.
+2. Student employee: the sidebar has no **Create Request** and no **Reports**. Open a request. Assignment is available. Status and the note are not on the page. **Log out**.
+3. Student: the sidebar says **My requests**. Create one fictional request. The list does not show an assignee. The request page has status and activity, and it does not show an assignee, an actor, a note, or **Request Management**. `/reports` and a staff-only control are **Not permitted**.
+
 ## Create a request
 
-Open http://127.0.0.1:5173/requests/new, or choose **Create Request** in the sidebar.
+Sign in as staff or as a student. Open http://127.0.0.1:5173/requests/new, or choose **Create Request** in the sidebar. A student employee who opens that address sees **Not permitted**.
 
 Enter fictional student information and request details, then choose **Submit request**. Every field is required. Spaces alone are rejected. Student ID is text, so leading zeros stay. On success the page shows the new request ID and status **New**, and it keeps what you typed until you choose **Create another request**. A failed submit, including a server validation error or a network error, also keeps what you typed.
 
@@ -108,9 +137,11 @@ Refresh keeps those filters. The browser back and forward buttons move between t
 
 `/requests/abc` and any other non-numeric id show **Request not found** without calling the API. A numeric id that is not in the database shows the same message from HTTP 404.
 
-## Manage a request (Phase C2)
+## Manage a request (Phase C2, limited by Phase D1B)
 
-Open a row. The record itself is unchanged. Under it, **Request Management** edits three things, each with its own **Save** button:
+Open a row. What you can change depends on the signed-in role. Staff see **Request Management** with assignment, status, and the staff note. A student employee sees assignment only. A student does not see **Request Management**, the assignee, or the note. The note help text says students and student employees do not receive it. The server omits that field; the page does not invent it.
+
+For a staff account, **Request Management** edits three things, each with its own **Save** button:
 
 - **Assigned To** is Unassigned, or one of Hessa, Fay, Zainah Zakarneh, Anas, Mohammed, and Nouriah. Unassigned sends `null`. After a successful save, the page shows the request returned by `PATCH /api/requests/{id}/assignment`, including status. Assigning an unassigned **New** request therefore shows **In Progress** immediately. Reassigning leaves the status as the response reports it.
 - **Request Status** is one of the five statuses. **Save status** calls `PATCH /api/requests/{id}/status` and shows the returned status.
@@ -120,7 +151,7 @@ The controls disable and show a pending label while a save is in flight. Success
 
 **Activity History** loads `GET /api/requests/{id}/activity` and lists it oldest first. Each row has a short description, the previous value when there is one, the new value when there is one, and the UTC timestamp used on the rest of the page. `demo-system` is labeled **Recorded by demo system**. The note text is not in this list. A successful save refreshes the activity list once. The request itself is taken from the PATCH response and is not fetched again.
 
-The sidebar badge reads **Phase C2**.
+The sidebar badge reads **Phase D1B**.
 
 ### Manual check
 
@@ -374,4 +405,4 @@ There is no login rate limit and no account lockout. There is no Microsoft sign-
 
 ## Scope
 
-Phase A is the shell, health endpoint, and SQLite initialization. Phase B1 is the request table and the create, list, and detail endpoints. Phase B2 is the Create Request page. Phase B3 is the request list, search, filters, and detail page. Phase C1 is the assignment, note, status, and activity API. Phase C2 is the request-management screen and the assignee column on the list. Phase D1A is backend authentication and authorization. Follow-ups, reports, and a signed-in frontend are not in this phase. The note field on the current screen is not what hides the note. The API omits `clarification_note` for every role except staff. See `docs/DECISIONS.md` and `HANDOFF.md`.
+Phase A is the shell, health endpoint, and SQLite initialization. Phase B1 is the request table and the create, list, and detail endpoints. Phase B2 is the Create Request page. Phase B3 is the request list, search, filters, and detail page. Phase C1 is the assignment, note, status, and activity API. Phase C2 is the request-management screen and the assignee column on the list. Phase D1A is backend authentication and authorization. Phase D1B is the signed-in frontend and the three role portals. Follow-ups and reports are not in this phase. The API omits `clarification_note` for every role except staff, and the page does not render a note for those roles. See `docs/DECISIONS.md` and `HANDOFF.md`.

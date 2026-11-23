@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react"
 import { Link, useLocation, useParams } from "react-router-dom"
 import { ArrowLeftIcon, FileQuestionIcon } from "lucide-react"
 
+import { useAuth } from "@/components/auth-state"
+import { NotPermitted } from "@/components/not-permitted"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -29,15 +31,17 @@ import {
   REQUEST_STATUSES,
   RequestApiError,
   UNASSIGNED_ASSIGNEE_VALUE,
-  activityActorLabel,
+  activityRecordedBy,
   describeActivityEvent,
   formatAssignee,
   formatRequestTimestamp,
   getActivity,
   getRequest,
+  hasAssignment,
   isAbortError,
   isRequestAssignee,
   isRequestStatus,
+  isStaffRequest,
   noteExceedsLimit,
   parseRequestId,
   updateAssignment,
@@ -46,18 +50,21 @@ import {
   type ActivityResponse,
   type RequestAssignee,
   type RequestStatus,
-  type StoredRequest,
+  type RoleRequest,
 } from "@/lib/requests"
+import { canAssignRequest, canChangeStatus, canEditNote } from "@/lib/auth"
 
 type DetailView =
   | { status: "loading" }
-  | { status: "ready"; request: StoredRequest }
+  | { status: "ready"; request: RoleRequest }
   | { status: "not-found" }
+  | { status: "forbidden" }
   | { status: "error"; message: string }
 
 export function RequestDetailPage() {
   const params = useParams()
   const location = useLocation()
+  const { user } = useAuth()
   const id = parseRequestId(params.id)
   const backTo = listPathFromState(location.state)
   const [retry, setRetry] = useState(0)
@@ -90,8 +97,15 @@ export function RequestDetailPage() {
         if (!active || isAbortError(error)) {
           return
         }
+        if (error instanceof RequestApiError && error.status === 401) {
+          return
+        }
         if (error instanceof RequestApiError && error.status === 404) {
           setLoaded({ id: requestId, retry, view: { status: "not-found" } })
+          return
+        }
+        if (error instanceof RequestApiError && error.status === 403) {
+          setLoaded({ id: requestId, retry, view: { status: "forbidden" } })
           return
         }
         const message =
@@ -114,7 +128,7 @@ export function RequestDetailPage() {
           className="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground"
         >
           <ArrowLeftIcon className="size-4" />
-          Back to requests
+          {user?.role === "student" ? "Back to my requests" : "Back to requests"}
         </Link>
       </div>
 
@@ -123,6 +137,10 @@ export function RequestDetailPage() {
           <Spinner aria-hidden="true" />
           <p>Loading request</p>
         </div>
+      ) : null}
+
+      {view.status === "forbidden" ? (
+        <NotPermitted description="Your account cannot view this request." />
       ) : null}
 
       {view.status === "not-found" ? (
@@ -224,13 +242,20 @@ function messageFromUnknown(error: unknown): string {
   return "The change could not be sent. Check that the API is running, then try again."
 }
 
-function RequestRecord({ request: initialRequest }: { request: StoredRequest }) {
+function RequestRecord({ request: initialRequest }: { request: RoleRequest }) {
+  const { user } = useAuth()
+  const role = user?.role ?? "student"
+  const allowAssign = canAssignRequest(role) && hasAssignment(initialRequest)
+  const allowStatus = canChangeStatus(role) && isStaffRequest(initialRequest)
+  const allowNote = canEditNote(role) && isStaffRequest(initialRequest)
   const [request, setRequest] = useState(initialRequest)
   const [assigneeValue, setAssigneeValue] = useState(
-    initialRequest.assigned_to ?? UNASSIGNED_ASSIGNEE_VALUE,
+    hasAssignment(initialRequest) ? (initialRequest.assigned_to ?? UNASSIGNED_ASSIGNEE_VALUE) : UNASSIGNED_ASSIGNEE_VALUE,
   )
   const [statusValue, setStatusValue] = useState<RequestStatus>(initialRequest.status)
-  const [note, setNote] = useState(initialRequest.clarification_note ?? "")
+  const [note, setNote] = useState(
+    isStaffRequest(initialRequest) ? (initialRequest.clarification_note ?? "") : "",
+  )
   const [assignmentSaving, setAssignmentSaving] = useState(false)
   const [statusSaving, setStatusSaving] = useState(false)
   const [noteAction, setNoteAction] = useState<"save" | "clear" | null>(null)
@@ -250,9 +275,13 @@ function RequestRecord({ request: initialRequest }: { request: StoredRequest }) 
     setAssignmentSaving(true)
     setAssignmentFeedback(null)
     const previousStatus = request.status
-    const previousAssignee = request.assigned_to
+    const previousAssignee = hasAssignment(request) ? request.assigned_to : null
     try {
       const updated = await updateAssignment(request.id, assigneeFromSelect(assigneeValue))
+      if (!hasAssignment(updated)) {
+        setAssignmentFeedback({ tone: "error", text: "The server response could not be read." })
+        return
+      }
       setRequest(updated)
       setAssigneeValue(updated.assigned_to ?? UNASSIGNED_ASSIGNEE_VALUE)
       setStatusValue((current) => (current === previousStatus ? updated.status : current))
@@ -276,9 +305,13 @@ function RequestRecord({ request: initialRequest }: { request: StoredRequest }) 
     statusLock.current = true
     setStatusSaving(true)
     setStatusFeedback(null)
-    const previousAssignee = request.assigned_to
+    const previousAssignee = hasAssignment(request) ? request.assigned_to : null
     try {
       const updated = await updateStatus(request.id, statusValue)
+      if (!isStaffRequest(updated)) {
+        setStatusFeedback({ tone: "error", text: "The server response could not be read." })
+        return
+      }
       setRequest(updated)
       setStatusValue(updated.status)
       setAssigneeValue((current) =>
@@ -312,6 +345,10 @@ function RequestRecord({ request: initialRequest }: { request: StoredRequest }) 
     setNoteFeedback(null)
     try {
       const updated = await updateNote(request.id, note)
+      if (!isStaffRequest(updated)) {
+        setNoteFeedback({ tone: "error", text: "The server response could not be read." })
+        return
+      }
       setRequest(updated)
       setNote(updated.clarification_note ?? "")
       setNoteFeedback({
@@ -336,6 +373,10 @@ function RequestRecord({ request: initialRequest }: { request: StoredRequest }) 
     setNoteFeedback(null)
     try {
       const updated = await updateNote(request.id, null)
+      if (!isStaffRequest(updated)) {
+        setNoteFeedback({ tone: "error", text: "The server response could not be read." })
+        return
+      }
       setRequest(updated)
       setNote("")
       setNoteFeedback({ tone: "success", text: "Note cleared." })
@@ -389,7 +430,12 @@ function RequestRecord({ request: initialRequest }: { request: StoredRequest }) 
               </dd>
             </div>
             <Field label="Category" value={request.category} />
-            <Field label="Assigned To" value={formatAssignee(request.assigned_to)} />
+            {hasAssignment(request) ? (
+              <Field label="Assigned To" value={formatAssignee(request.assigned_to)} />
+            ) : null}
+            {hasAssignment(request) && request.assignee_display_name ? (
+              <Field label="Assignee display name" value={request.assignee_display_name} />
+            ) : null}
             <Field label="Student name" value={request.student_name} />
             <Field label="Student ID" value={request.student_id} mono />
             <Field label="Student contact" value={request.student_contact} />
@@ -399,6 +445,7 @@ function RequestRecord({ request: initialRequest }: { request: StoredRequest }) 
         </CardContent>
       </Card>
 
+      {allowAssign || allowStatus || allowNote ? (
       <Card>
         <CardHeader>
           <CardTitle>
@@ -413,10 +460,12 @@ function RequestRecord({ request: initialRequest }: { request: StoredRequest }) 
         <CardContent>
           <div className="flex flex-col gap-6" aria-labelledby="request-management-heading">
             <p className="text-sm text-muted-foreground">
-              Each change is saved on its own. Assigning an unassigned New request
-              sets the status to In Progress.
+              {allowStatus
+                ? "Each change is saved on its own. Assigning an unassigned New request sets the status to In Progress."
+                : "Save assignment on its own. Assigning an unassigned New request sets the status to In Progress."}
             </p>
 
+            {allowAssign ? (
             <form
               className="flex flex-col gap-3"
               aria-busy={assignmentSaving}
@@ -440,7 +489,9 @@ function RequestRecord({ request: initialRequest }: { request: StoredRequest }) 
               </div>
               <FeedbackLine feedback={assignmentFeedback} />
             </form>
+            ) : null}
 
+            {allowStatus ? (
             <form
               className="flex flex-col gap-3"
               aria-busy={statusSaving}
@@ -468,7 +519,9 @@ function RequestRecord({ request: initialRequest }: { request: StoredRequest }) 
               </div>
               <FeedbackLine feedback={statusFeedback} />
             </form>
+            ) : null}
 
+            {allowNote ? (
             <form
               className="flex flex-col gap-3"
               aria-busy={noteAction !== null}
@@ -496,8 +549,8 @@ function RequestRecord({ request: initialRequest }: { request: StoredRequest }) 
                   }}
                 />
                 <p id="request-note-help" className="text-sm text-muted-foreground">
-                  Optional. Maximum 2000 characters. Intended for Student Life
-                  employees. Not access-controlled in this demo.
+                  Optional. Maximum 2000 characters. Staff only. Students and
+                  student employees do not receive this note.
                 </p>
                 <p
                   id="request-note-count"
@@ -531,9 +584,11 @@ function RequestRecord({ request: initialRequest }: { request: StoredRequest }) 
                 <FeedbackLine feedback={noteFeedback} />
               )}
             </form>
+            ) : null}
           </div>
         </CardContent>
       </Card>
+      ) : null}
 
       <ActivityHistory requestId={request.id} version={activityVersion} />
     </div>
@@ -629,6 +684,9 @@ function ActivityHistory({ requestId, version }: { requestId: number; version: n
         if (!active || isAbortError(error)) {
           return
         }
+        if (error instanceof RequestApiError && error.status === 401) {
+          return
+        }
         const message =
           error instanceof RequestApiError
             ? error.message
@@ -680,7 +738,7 @@ function ActivityHistory({ requestId, version }: { requestId: number; version: n
           {view.status === "ready" && view.data.items.length > 0 ? (
             <ol aria-label="Activity history" className="flex flex-col gap-4">
               {view.data.items.map((event) => {
-                const actor = activityActorLabel(event.actor)
+                const actor = activityRecordedBy(event)
                 return (
                   <li key={event.id} className="flex flex-col gap-1 border-b pb-4 last:border-b-0">
                     <p className="text-sm font-medium">{describeActivityEvent(event)}</p>

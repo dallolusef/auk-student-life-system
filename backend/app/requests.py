@@ -1,9 +1,9 @@
 """HTTP API for student-life requests.
 
-Create, list, and fetch stay compatible with Phase B1 and B3. Phase C1 adds
-assignment, one clarification note, status changes, and an append-only
-activity list. Those mutation routes are demo-only: there is no
-authentication, and staff-only access is not enforced.
+Create, list, and fetch keep the Phase B1 and B3 filters. Assignment, the
+clarification note, status, and activity keep the Phase C1 behavior. Every
+route requires a signed-in account. The response model depends on the role
+so ``clarification_note`` is not present for students or student employees.
 """
 
 from __future__ import annotations
@@ -11,27 +11,32 @@ from __future__ import annotations
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pydantic import BaseModel
 from sqlalchemy import Select, func, or_, select
 from sqlalchemy.orm import Session
 
+from app.auth import FORBIDDEN_DETAIL, AuthContext, require_mutation, get_auth_context
 from app.database import get_db
 from app.models import (
-    DEMO_ACTOR,
+    ACTOR_TYPE_USER,
     RequestCategory,
     RequestEvent,
     RequestEventType,
     RequestStatus,
     StudentRequest,
+    User,
     utc_now,
 )
 from app.schemas import (
-    RequestActivityResponse,
     RequestAssignmentUpdate,
     RequestCreate,
-    RequestEventRead,
-    RequestListResponse,
+    RequestEventReadStaff,
+    RequestEventReadStudent,
+    RequestEventReadStudentEmployee,
     RequestNoteUpdate,
-    RequestRead,
+    RequestReadStaff,
+    RequestReadStudent,
+    RequestReadStudentEmployee,
     RequestStatusUpdate,
 )
 
@@ -41,10 +46,82 @@ DEFAULT_PAGE_LIMIT = 20
 MAX_PAGE_LIMIT = 100
 SEARCH_MAX_LENGTH = 200
 _LIKE_ESCAPE = "\\"
+_STUDENT_ACTIVITY = {
+    RequestEventType.CREATED.value,
+    RequestEventType.STATUS_CHANGED.value,
+}
 
 
-@router.post("", response_model=RequestRead, status_code=status.HTTP_201_CREATED)
-def create_request(payload: RequestCreate, db: Session = Depends(get_db)) -> RequestRead:
+def _forbidden() -> HTTPException:
+    return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=FORBIDDEN_DETAIL)
+
+
+def _not_found() -> HTTPException:
+    return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Request not found")
+
+
+def _dump(model: BaseModel) -> dict[str, object]:
+    return model.model_dump(mode="json")
+
+
+def _staff_display_names(db: Session) -> dict[str, str]:
+    rows = db.execute(
+        select(User.staff_label, User.display_name).where(User.staff_label.is_not(None))
+    ).all()
+    return {str(label): str(name) for label, name in rows if label is not None}
+
+
+def _present_request(
+    record: StudentRequest,
+    role: str,
+    display_names: dict[str, str],
+) -> dict[str, object]:
+    """Serialize ``record`` with the schema for ``role``.
+
+    Student and student-employee models have no ``clarification_note`` field.
+    """
+    if role == "student":
+        return _dump(RequestReadStudent.model_validate(record))
+    display_name = display_names.get(record.assigned_to) if record.assigned_to else None
+    if role == "student_employee":
+        body = RequestReadStudentEmployee.model_validate(record)
+        return _dump(body.model_copy(update={"assignee_display_name": display_name}))
+    if role == "staff":
+        body = RequestReadStaff.model_validate(record)
+        return _dump(body.model_copy(update={"assignee_display_name": display_name}))
+    raise _forbidden()
+
+
+def _present_event(row: RequestEvent, role: str) -> dict[str, object] | None:
+    if role == "student":
+        if row.event_type not in _STUDENT_ACTIVITY:
+            return None
+        return _dump(RequestEventReadStudent.model_validate(row))
+    if role == "student_employee":
+        return _dump(RequestEventReadStudentEmployee.model_validate(row))
+    if role == "staff":
+        return _dump(RequestEventReadStaff.model_validate(row))
+    raise _forbidden()
+
+
+@router.post("", status_code=status.HTTP_201_CREATED)
+def create_request(
+    payload: RequestCreate,
+    auth: AuthContext = Depends(require_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    """Create a request. The owner comes from the session, never the body.
+
+    A student owns the new row. Staff may create an unowned intake row, which
+    keeps the Phase B2 flow of recording a request before a student account
+    exists. A student employee cannot create.
+    """
+    if auth.role == "student":
+        owner_user_id: int | None = auth.user_id
+    elif auth.role == "staff":
+        owner_user_id = None
+    else:
+        raise _forbidden()
     record = StudentRequest(
         student_name=payload.student_name,
         student_id=payload.student_id,
@@ -52,6 +129,7 @@ def create_request(payload: RequestCreate, db: Session = Depends(get_db)) -> Req
         category=payload.category.value,
         subject=payload.subject,
         description=payload.description,
+        owner_user_id=owner_user_id,
     )
     db.add(record)
     db.flush()
@@ -62,17 +140,36 @@ def create_request(payload: RequestCreate, db: Session = Depends(get_db)) -> Req
         previous_value=None,
         new_value=record.status,
         created_at=record.created_at,
+        auth=auth,
     )
     db.commit()
     db.refresh(record)
-    return RequestRead.model_validate(record)
+    return _present_request(record, auth.role, _staff_display_names(db))
 
 
-def _require_request(db: Session, request_id: int) -> StudentRequest:
+def _require_request(db: Session, request_id: int, auth: AuthContext) -> StudentRequest:
+    """Return the row, or 404 when it is missing or hidden from this student.
+
+    Students who ask for someone else's request get the same 404 as a missing
+    id. That avoids confirming that the id exists. Staff and student employees
+    can read every row, including historical rows whose owner is null.
+    """
     record = db.get(StudentRequest, request_id)
     if record is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Request not found")
+        raise _not_found()
+    if auth.role == "student" and record.owner_user_id != auth.user_id:
+        raise _not_found()
     return record
+
+
+def _require_staff(auth: AuthContext) -> None:
+    if auth.role != "staff":
+        raise _forbidden()
+
+
+def _require_assignment_role(auth: AuthContext) -> None:
+    if auth.role not in {"staff", "student_employee"}:
+        raise _forbidden()
 
 
 def _record_event(
@@ -83,14 +180,18 @@ def _record_event(
     previous_value: str | None,
     new_value: str | None,
     created_at: datetime,
+    auth: AuthContext,
 ) -> None:
+    """Append one event. The actor is the authenticated account, not the body."""
     db.add(
         RequestEvent(
             request_id=request_id,
             event_type=event_type.value,
             previous_value=previous_value,
             new_value=new_value,
-            actor=DEMO_ACTOR,
+            actor=auth.username,
+            actor_type=ACTOR_TYPE_USER,
+            actor_user_id=auth.user_id,
             created_at=created_at,
         )
     )
@@ -131,13 +232,14 @@ def apply_request_filters(
     q: str | None = None,
     category: RequestCategory | None = None,
     status_value: RequestStatus | None = None,
+    owner_user_id: int | None = None,
 ) -> Select[tuple[object]]:
     """Apply list filters to ``statement``.
 
-    Access scope belongs in this function when authentication exists.
-    A Student would see only their own requests, a Student Employee or
-    other staff member would see the requests they are permitted to see,
-    and a Supervisor would see all. This phase does not implement roles.
+    ``owner_user_id`` scopes a student to rows they own. Staff and student
+    employees pass None, which does not add an owner predicate, so historical
+    rows with a null owner stay visible to them. A null owner never matches a
+    student's id.
     """
     if q:
         pattern = _contains_like_pattern(q)
@@ -152,11 +254,14 @@ def apply_request_filters(
         statement = statement.where(StudentRequest.category == category.value)
     if status_value is not None:
         statement = statement.where(StudentRequest.status == status_value.value)
+    if owner_user_id is not None:
+        statement = statement.where(StudentRequest.owner_user_id == owner_user_id)
     return statement
 
 
-@router.get("", response_model=RequestListResponse)
+@router.get("")
 def list_requests(
+    auth: AuthContext = Depends(get_auth_context),
     db: Session = Depends(get_db),
     limit: int = Query(
         DEFAULT_PAGE_LIMIT,
@@ -186,14 +291,16 @@ def list_requests(
         alias="status",
         description="Exact request status. Unknown values are rejected.",
     ),
-) -> RequestListResponse:
+) -> dict[str, object]:
     term = normalize_search_term(q)
+    owner_scope = auth.user_id if auth.role == "student" else None
     total = db.scalar(
         apply_request_filters(
             select(func.count()).select_from(StudentRequest),
             q=term,
             category=category,
             status_value=status_filter,
+            owner_user_id=owner_scope,
         )
     ) or 0
     rows = db.scalars(
@@ -202,42 +309,53 @@ def list_requests(
             q=term,
             category=category,
             status_value=status_filter,
+            owner_user_id=owner_scope,
         )
         .order_by(StudentRequest.created_at.desc(), StudentRequest.id.desc())
         .limit(limit)
         .offset(offset)
     ).all()
-    return RequestListResponse(
-        items=[RequestRead.model_validate(row) for row in rows],
-        total=total,
-        limit=limit,
-        offset=offset,
-    )
+    display_names = _staff_display_names(db)
+    return {
+        "items": [_present_request(row, auth.role, display_names) for row in rows],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    }
 
 
-@router.get("/{request_id}", response_model=RequestRead)
-def get_request(request_id: int, db: Session = Depends(get_db)) -> RequestRead:
-    return RequestRead.model_validate(_require_request(db, request_id))
+@router.get("/{request_id}")
+def get_request(
+    request_id: int,
+    auth: AuthContext = Depends(get_auth_context),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    record = _require_request(db, request_id, auth)
+    return _present_request(record, auth.role, _staff_display_names(db))
 
 
-@router.patch("/{request_id}/assignment", response_model=RequestRead)
+@router.patch("/{request_id}/assignment")
 def update_assignment(
     request_id: int,
     payload: RequestAssignmentUpdate,
+    auth: AuthContext = Depends(require_mutation),
     db: Session = Depends(get_db),
-) -> RequestRead:
+) -> dict[str, object]:
     """Set or clear ``assigned_to``.
 
-    Assigning a request that is unassigned and ``New`` also moves it to
-    ``In Progress`` and writes both events. Reassignment keeps the current
-    status and the note. Unassigning keeps the status. Sending the stored
-    value again, including null when it is already null, does not write an
-    event and does not change ``updated_at``.
+    Staff and student employees may assign, reassign, and unassign. Students
+    may not. The body is still the label, not an account id. Assigning a
+    request that is unassigned and ``New`` also moves it to ``In Progress``
+    and writes both events. Reassignment keeps the current status and the
+    note. Unassigning keeps the status. Sending the stored value again,
+    including null when it is already null, does not write an event and does
+    not change ``updated_at``.
     """
-    record = _require_request(db, request_id)
+    _require_assignment_role(auth)
+    record = _require_request(db, request_id, auth)
     new_assignee = None if payload.assigned_to is None else payload.assigned_to.value
     if record.assigned_to == new_assignee:
-        return RequestRead.model_validate(record)
+        return _present_request(record, auth.role, _staff_display_names(db))
 
     now = utc_now()
     previous_assignee = record.assigned_to
@@ -249,6 +367,7 @@ def update_assignment(
         previous_value=previous_assignee,
         new_value=new_assignee,
         created_at=now,
+        auth=auth,
     )
     if (
         previous_assignee is None
@@ -264,49 +383,55 @@ def update_assignment(
             previous_value=previous_status,
             new_value=record.status,
             created_at=now,
+            auth=auth,
         )
     record.updated_at = now
     db.commit()
     db.refresh(record)
-    return RequestRead.model_validate(record)
+    return _present_request(record, auth.role, _staff_display_names(db))
 
 
-@router.patch("/{request_id}/note", response_model=RequestRead)
+@router.patch("/{request_id}/note")
 def update_note(
     request_id: int,
     payload: RequestNoteUpdate,
+    auth: AuthContext = Depends(require_mutation),
     db: Session = Depends(get_db),
-) -> RequestRead:
-    """Replace the single clarification note.
+) -> dict[str, object]:
+    """Replace the single clarification note. Staff only.
 
     Note text is not copied into activity history. Setting the same stored
-    value again does not change ``updated_at``.
+    value again does not change ``updated_at``. The response uses the staff
+    schema, which is the only schema that includes the note.
     """
-    record = _require_request(db, request_id)
+    _require_staff(auth)
+    record = _require_request(db, request_id, auth)
     if record.clarification_note == payload.clarification_note:
-        return RequestRead.model_validate(record)
+        return _present_request(record, auth.role, _staff_display_names(db))
     record.clarification_note = payload.clarification_note
     record.updated_at = utc_now()
     db.commit()
     db.refresh(record)
-    return RequestRead.model_validate(record)
+    return _present_request(record, auth.role, _staff_display_names(db))
 
 
-@router.patch("/{request_id}/status", response_model=RequestRead)
+@router.patch("/{request_id}/status")
 def update_status(
     request_id: int,
     payload: RequestStatusUpdate,
+    auth: AuthContext = Depends(require_mutation),
     db: Session = Depends(get_db),
-) -> RequestRead:
-    """Set status to any approved value.
+) -> dict[str, object]:
+    """Set status to any approved value. Staff only.
 
     The same status again does not write an event and does not change
     ``updated_at``. A note is not required for any status, including Resolved.
     """
-    record = _require_request(db, request_id)
+    _require_staff(auth)
+    record = _require_request(db, request_id, auth)
     new_status = payload.status.value
     if record.status == new_status:
-        return RequestRead.model_validate(record)
+        return _present_request(record, auth.role, _staff_display_names(db))
     now = utc_now()
     previous_status = record.status
     record.status = new_status
@@ -318,23 +443,31 @@ def update_status(
         previous_value=previous_status,
         new_value=new_status,
         created_at=now,
+        auth=auth,
     )
     db.commit()
     db.refresh(record)
-    return RequestRead.model_validate(record)
+    return _present_request(record, auth.role, _staff_display_names(db))
 
 
-@router.get("/{request_id}/activity", response_model=RequestActivityResponse)
-def list_activity(request_id: int, db: Session = Depends(get_db)) -> RequestActivityResponse:
-    """Return every event for the request, oldest first.
+@router.get("/{request_id}/activity")
+def list_activity(
+    request_id: int,
+    auth: AuthContext = Depends(get_auth_context),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    """Return permitted events for the request, oldest first.
 
-    There is no update or delete route for these rows. The list is not paged.
+    Staff see every event, including ``actor_user_id``. Student employees see
+    every event type without that id. Students see ``created`` and
+    ``status_changed`` for their own requests, without actor fields. There is
+    no update or delete route. The list is not paged.
     """
-    record = _require_request(db, request_id)
+    record = _require_request(db, request_id, auth)
     rows = db.scalars(
         select(RequestEvent)
         .where(RequestEvent.request_id == record.id)
         .order_by(RequestEvent.created_at.asc(), RequestEvent.id.asc())
     ).all()
-    items = [RequestEventRead.model_validate(row) for row in rows]
-    return RequestActivityResponse(items=items, total=len(items))
+    items = [item for row in rows if (item := _present_event(row, auth.role)) is not None]
+    return {"items": items, "total": len(items)}

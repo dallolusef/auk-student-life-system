@@ -1,6 +1,92 @@
 # Handoff — Milestone 0
 
-Phase C2 is the latest slice: the request page calls the Phase C1 assignment, note, and status routes, and the list shows the assignee. Phase C1, Phase B3, Phase B2, Phase B1, and Phase A evidence are kept below. Verification for every phase was done on **Linux**, not macOS.
+Phase D1A is the latest slice: backend sessions and role checks. The Phase C2 frontend is unchanged. Phase C2, Phase C1, Phase B3, Phase B2, Phase B1, and Phase A evidence are kept below. Verification for every phase was done on **Linux**, not macOS.
+
+## Phase D1A — backend authentication and authorization
+
+Date: 23 November 2026. Branch: `feature/d1a-backend-auth`, created from `97a8ad24386c70c64aa91f5a91cce207cc422d17` (`origin/main`, merge of PR #6). Verification environment: **Linux** only (kernel 6.12.113+, x86_64, Python 3.12.3). Not run on macOS.
+
+Phase D1A adds `users`, `sessions`, and `requests.owner_user_id`, replaces the activity actor check that allowed only `demo-system`, and requires a server session on every `/api/requests` route. It does not modify `frontend/`. It does not open a pull request and it does not change `main`.
+
+### What is done
+
+- `POST /api/auth/login`, `POST /api/auth/logout`, and `GET /api/auth/me`. The session cookie is `auk_session` (HttpOnly, `SameSite=Lax`, `Path=/`, `Secure` only when `AUK_COOKIE_SECURE` is true). The database stores a SHA-256 digest of the cookie. Login and `/me` return the CSRF secret. Passwords are argon2id hashes from `argon2-cffi`.
+- Staff, student employees, and students are enforced with separate response models. Students do not receive `clarification_note`, assignee labels, or another student's rows (HTTP 404, same body as a missing id). Student employees can assign and cannot change status or the note. The note field is absent from their JSON, not null.
+- Staff may create an unowned intake row. Student employees may not create. Students own the row they create. Client `owner_user_id` and actor fields are HTTP 422.
+- Schema version 2. A version 1 `request_events` table is rebuilt in the migration transaction because its actor check cannot be altered. Historical rows stay `demo-system`. New events record the signed-in user. `user_version` is never lowered. Startup does not create accounts. `python -m app.seed_demo_accounts` creates fictional demo accounts and is refused when `AUK_ENV=production` or `AUK_PRODUCTION` is true.
+- `GET /api/health` stays public. Interactive docs stay public. There is no rate limit.
+
+### Verification evidence
+
+Commands were run from this Linux machine, from `backend/` unless noted.
+
+`git fetch origin` then `git rev-parse origin/main` printed `97a8ad24386c70c64aa91f5a91cce207cc422d17`.
+
+`.venv/bin/python -m pytest -q` exited 0. `backend/pytest.ini` already sets `addopts = -q`, so this extra `-q` prints only progress marks. Those marks are 134 tests. The same suite with the summary visible:
+
+`.venv/bin/python -m pytest -o addopts= -q`
+
+```text
+134 passed in 14.88s
+```
+
+That includes the previous request, health, database, and migration tests, now signed in as a fictional staff account where the route requires it, plus the new auth, seed, and version-1 migration tests. Assertions on status codes, filters, note privacy inside activity, and the no-op rules were kept. Actor assertions on new API events now expect the signed-in username instead of `demo-system`. Historical `demo-system` rows are covered by the migration tests.
+
+Live check, still Linux. A copy of a version 1 SQLite file with one fictional request (assigned to Fay, actor `demo-system`) was migrated by `init_db`. `PRAGMA user_version` became 2. The row stayed assigned to Fay with `owner_user_id` null. Both events stayed `demo-system` / `system` / null `actor_user_id`. `users` was empty until `python -m app.seed_demo_accounts`, which created 9 accounts and printed a random password once. That password is not recorded here. Uvicorn then served `http://127.0.0.1:8000` with `DATABASE_URL` pointed at that file.
+
+curl, with a cookie jar, showed: health 200 without a cookie; `GET /api/requests` 401 without a cookie; wrong password 401 `Invalid username or password.`; staff login 200 with `Set-Cookie` containing HttpOnly, `SameSite=lax`, `Path=/`, and no `Secure` (because `AUK_COOKIE_SECURE` was unset); `/api/auth/me` 200; staff detail of the historical row included the note and a null owner; staff activity showed `demo-system`; status without `X-CSRF-Token` was 403; status with the token was 200 and kept the note; `Origin: http://evil.example` was 403; the student login omitted `staff_label`; the student received 404 for the historical row and an empty list; the student create returned 201 without `clarification_note` or `assigned_to`; the student employee received the historical row without the note key, received 403 for status, and received 200 when assigning `Hessa` (display name `Hessa Demo`, note key still absent); allowed CORS origin echoed `http://127.0.0.1:5173` with credentials true; the other origin did not receive `access-control-allow-origin`; staff logout was 204 and cleared the cookie; `/me` with that jar was then 401. Cookie values and the CSRF token were redacted in the notes for this check.
+
+`git diff --stat origin/main -- frontend` is empty.
+
+### How to test this on macOS
+
+These steps were not run on a Mac.
+
+1. Install Python 3.12 with Homebrew, as in `README.md`, and put it on `PATH`.
+2. From the repository root:
+
+```bash
+cd backend
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+pytest
+python -m app.seed_demo_accounts
+uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+3. Copy the password the seed command prints. Do not commit it. In another terminal, run the curl examples in `README.md` under Authentication, using `hessa.demo`, then `layla.student.demo`, then `samira.employee.demo`.
+4. Confirm a student `GET` of a staff-created or historical id is 404, a student-employee status PATCH is 403, and the note key is absent from that employee's JSON.
+5. Open the Phase C2 frontend (`npm ci` and `npm run dev` in `frontend/`). Health can show Connected. Creating or opening a request returns an error because those calls are now HTTP 401. That is expected until a frontend auth phase.
+6. Set `AUK_COOKIE_SECURE=true` only if you terminate TLS in front of the API. Leave it false for `http://127.0.0.1`.
+
+### Known limitations
+
+- Verified on Linux only. The macOS steps above were not executed here.
+- No rate limit and no lockout on login.
+- No password reset, no account-administration API, and no multi-factor step.
+- Login rotates only the presented session. Other devices stay signed in until expiry or their own logout.
+- Idle timeout is off unless `AUK_SESSION_IDLE_TIMEOUT_SECONDS` is set.
+- `/docs`, `/redoc`, and `/openapi.json` are unauthenticated.
+- Activity rows are append-only because the API has no update or delete route. There is no SQLite trigger blocking a direct `UPDATE`.
+- The Phase C2 UI does not log in and will receive 401 on `/api/requests`.
+- Demo accounts are local-development-only and exist only after the seed command. Do not point that command at a production file. `AUK_ENV=production` or `AUK_PRODUCTION=true` makes it refuse.
+- Staff creation of unowned requests, and the decision that student employees cannot create, need Yousef's confirmation. Students do not see assignee names. Student employees see assignee labels and the actor username, not the note.
+
+### Decisions for Yousef
+
+- Staff may still create an unowned intake request. Student employees may not create.
+- Students see status changes on their own requests and do not see who the request is assigned to.
+- `assigned_to` remains the six labels. Accounts attach through `users.staff_label` instead of replacing the column.
+
+### Next steps (not started)
+
+A frontend phase that logs in, stores nothing but the CSRF token in script-readable memory, and sends `X-CSRF-Token` on PATCH and POST. Follow-ups and reports stay deferred.
+
+
+
+
 
 ## Phase C2 — request management screen
 

@@ -32,7 +32,12 @@ def test_init_db_creates_sqlite_file_and_requests_table(tmp_path, monkeypatch) -
 
     assert db_file.is_file()
     assert db_file.read_bytes().startswith(b"SQLite format 3")
-    assert set(inspect(bound).get_table_names()) == {"requests", "request_events"}
+    assert set(inspect(bound).get_table_names()) == {
+        "requests",
+        "request_events",
+        "users",
+        "sessions",
+    }
     columns = {column["name"] for column in inspect(bound).get_columns("requests")}
     assert columns == {
         "id",
@@ -45,20 +50,35 @@ def test_init_db_creates_sqlite_file_and_requests_table(tmp_path, monkeypatch) -
         "status",
         "assigned_to",
         "clarification_note",
+        "owner_user_id",
         "created_at",
         "updated_at",
     }
+    event_columns = {column["name"] for column in inspect(bound).get_columns("request_events")}
+    assert {"actor", "actor_type", "actor_user_id"}.issubset(event_columns)
     with bound.connect() as connection:
         assert connection.execute(text("SELECT 1")).scalar_one() == 1
         assert connection.execute(text("PRAGMA user_version")).scalar_one() == SCHEMA_VERSION
+        assert connection.execute(text("SELECT COUNT(*) FROM users")).scalar_one() == 0
     assert list(db_file.parent.glob("*.c1-premigration-*.db")) == []
+    assert list(db_file.parent.glob("*.d1a-premigration-*.db")) == []
 
 
 def test_init_db_is_idempotent(database_url: str) -> None:
     first = init_db(database_url)
     second = init_db(database_url)
-    assert set(inspect(first).get_table_names()) == {"requests", "request_events"}
-    assert set(inspect(second).get_table_names()) == {"requests", "request_events"}
+    assert set(inspect(first).get_table_names()) == {
+        "requests",
+        "request_events",
+        "users",
+        "sessions",
+    }
+    assert set(inspect(second).get_table_names()) == {
+        "requests",
+        "request_events",
+        "users",
+        "sessions",
+    }
     with second.connect() as connection:
         assert connection.execute(text("PRAGMA user_version")).scalar_one() == SCHEMA_VERSION
 

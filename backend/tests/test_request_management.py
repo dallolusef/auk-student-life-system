@@ -5,7 +5,6 @@ Each test uses a temporary SQLite file. Sample people and notes are fictional.
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Iterator
 
 import httpx
@@ -13,8 +12,8 @@ import pytest
 from sqlalchemy import text
 
 from app import database
-from app.main import app, lifespan
-from app.models import CLARIFICATION_NOTE_MAX_LENGTH, DEMO_ACTOR, RequestAssignee, RequestStatus
+from app.models import CLARIFICATION_NOTE_MAX_LENGTH, RequestAssignee, RequestStatus
+from tests.api_client import STAFF_USERNAME, _request, _run, staff_user_id
 
 NOTE_TOKEN = "NOTE-SECRET-fictional-token-8841"
 
@@ -35,35 +34,6 @@ def _payload(**overrides: object) -> dict[str, object]:
     }
     body.update(overrides)
     return body
-
-
-async def _request(
-    method: str,
-    path: str,
-    *,
-    json: dict[str, object] | None = None,
-    params: dict[str, object] | None = None,
-    headers: dict[str, str] | None = None,
-) -> httpx.Response:
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        response = await client.request(
-            method,
-            path,
-            json=json,
-            params=params,
-            headers=headers,
-        )
-        await response.aread()
-        return response
-
-
-def _run(scenario):
-    async def _wrapped():
-        async with lifespan(app):
-            return await scenario()
-
-    return asyncio.run(_wrapped())
 
 
 def _rewind_updated_at(request_id: int) -> None:
@@ -207,7 +177,9 @@ def test_assigning_unassigned_new_request_records_assignment_and_status() -> Non
     created_event, assignment_event, status_event = activity["items"]
     assert created_event["previous_value"] is None
     assert created_event["new_value"] == "New"
-    assert created_event["actor"] == DEMO_ACTOR
+    assert created_event["actor"] == STAFF_USERNAME
+    assert created_event["actor_type"] == "user"
+    assert created_event["actor_user_id"] == staff_user_id()
     assert created_event["created_at"] == created["created_at"]
     assert assignment_event["previous_value"] is None
     assert assignment_event["new_value"] == "Hessa"
@@ -215,7 +187,10 @@ def test_assigning_unassigned_new_request_records_assignment_and_status() -> Non
     assert status_event["new_value"] == "In Progress"
     assert assignment_event["created_at"] == status_event["created_at"] == body["updated_at"]
     assert assignment_event["id"] < status_event["id"]
-    assert all(item["actor"] == DEMO_ACTOR for item in activity["items"])
+    assert assignment_event["actor"] == STAFF_USERNAME
+    assert status_event["actor"] == STAFF_USERNAME
+    assert all(item["actor"] == STAFF_USERNAME for item in activity["items"])
+    assert all(item["actor_user_id"] == staff_user_id() for item in activity["items"])
 
 
 def test_reassignment_preserves_status_and_note() -> None:
@@ -708,9 +683,13 @@ def test_activity_order_contents_and_note_privacy() -> None:
             "previous_value",
             "new_value",
             "actor",
+            "actor_type",
+            "actor_user_id",
             "created_at",
         }
-        assert item["actor"] == "demo-system"
+        assert item["actor"] == STAFF_USERNAME
+        assert item["actor_type"] == "user"
+        assert item["actor_user_id"] == staff_user_id()
         assert NOTE_TOKEN not in str(item)
     assert NOTE_TOKEN not in str(activity)
     assert result["detail_note"] == NOTE_TOKEN

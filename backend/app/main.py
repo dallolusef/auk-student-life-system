@@ -1,9 +1,8 @@
 """FastAPI application for Milestone 0.
 
-``GET /api/health`` reports process and SQLite status. ``/api/requests``
-creates, lists, and fetches student requests, and the Phase C1 routes
-assign, annotate, and change status. There is no authentication. Those
-mutation routes are a local demo only.
+``GET /api/health`` reports process and SQLite status and stays public.
+Everything under ``/api/requests`` requires a session. ``/api/auth`` logs
+in, logs out, and reports the current account.
 """
 
 from contextlib import asynccontextmanager
@@ -13,6 +12,7 @@ from typing import Literal
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.auth import router as auth_router
 from app.config import APP_NAME, APP_VERSION, get_cors_origins
 from app.database import check_database, init_db
 from app.requests import router as requests_router
@@ -31,10 +31,11 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=get_cors_origins(),
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Accept", "Content-Type", "X-CSRF-Token"],
 )
 
+app.include_router(auth_router)
 app.include_router(requests_router)
 
 

@@ -2,7 +2,7 @@
 
 University demo prototype (target April 2027) for recording unresolved student inquiries, assigning responsibility, tracking progress and follow-ups, and supporting management reporting.
 
-**Milestone 0.** Phase A is the local React shell, `GET /api/health`, and SQLite initialization. Phase B1 adds the `requests` table and the request API on that same SQLite file. Phase B2 adds the Create Request page. Phase B3 adds the request list, search, filters, and a request page. Phase C1 adds assignment, one clarification note, status changes, and an activity history on the API. Phase C2 calls those routes from the request page and shows the assignee on the list. The app does not record follow-ups, authenticate, or enforce roles. All labels and sample records are fictional. There is no real university data and no deployment.
+**Milestone 0.** Phase A is the local React shell, `GET /api/health`, and SQLite initialization. Phase B1 adds the `requests` table and the request API on that same SQLite file. Phase B2 adds the Create Request page. Phase B3 adds the request list, search, filters, and a request page. Phase C1 adds assignment, one clarification note, status changes, and an activity history on the API. Phase C2 calls those routes from the request page and shows the assignee on the list. Phase D1A adds backend accounts, server-side sessions, and role checks. The Phase C2 frontend does not log in yet, so those screens receive HTTP 401 until a later frontend phase. The app does not record follow-ups or reports. All labels and sample records are fictional. There is no real university data and no deployment.
 
 Verification for this phase was done on **Linux** (Ubuntu, Python 3.12.3, Node.js v22.23.4, npm 10.9.9). The commands below are the macOS Apple Silicon startup path. They were not run on a Mac.
 
@@ -53,11 +53,13 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
 - Health: http://127.0.0.1:8000/api/health
 - Interactive API docs: http://127.0.0.1:8000/docs
 
-Startup creates `backend/data/auk_student_life.db` (gitignored) and any tables registered on the SQLAlchemy `Base`, including `requests`. To initialize that file without leaving the server running:
+Startup creates `backend/data/auk_student_life.db` (gitignored) and any tables registered on the SQLAlchemy `Base`, including `requests`, `users`, and `sessions`. It migrates an older file and does not create accounts. To initialize that file without leaving the server running:
 
 ```bash
 python -m app.init_db
 ```
+
+Demo accounts are a separate local-development command. See [Authentication](#authentication-phase-d1a). Do not run that command against a production database.
 
 Optional overrides are listed in `backend/.env.example`. Copy it to `backend/.env` only if you need to change them. Do not put secrets in either file.
 
@@ -73,7 +75,7 @@ npm run dev
 
 - App: http://127.0.0.1:5173
 
-The dev server proxies `/api` to `http://127.0.0.1:8000`. The shell calls `GET /api/health` and shows Loading, Connected, or Unreachable, including the database status from the JSON body.
+The dev server proxies `/api` to `http://127.0.0.1:8000`. The shell calls `GET /api/health` and shows Loading, Connected, or Unreachable, including the database status from the JSON body. Health stays public. The Phase C2 pages that call `/api/requests` do not send a session cookie or `X-CSRF-Token`, so those calls are HTTP 401 until a frontend authentication phase exists.
 
 `frontend/.env.example` documents `VITE_API_BASE_URL` (leave empty to use the proxy) and `DEV_PROXY_TARGET`.
 
@@ -157,7 +159,7 @@ npm run build
 
 ## Request API (Phase B1)
 
-The process listens on `http://127.0.0.1:8000`. There is no authentication. Sample records must be fictional. Interactive docs are at `http://127.0.0.1:8000/docs`.
+The process listens on `http://127.0.0.1:8000`. Phase D1A requires a session for every `/api/requests` route. Sample records must be fictional. Interactive docs are at `http://127.0.0.1:8000/docs` and are not behind a session.
 
 `POST /api/requests` creates one request and returns HTTP 201 with the stored JSON object. `status` is always `"New"`. The server sets `id`, `created_at`, and `updated_at`. Clients must not send those fields, or `status`. Any extra field is HTTP 422.
 
@@ -310,16 +312,66 @@ On the Linux check, assigning `Hessa` to a new unassigned request returned `"sta
 7. Repeat the same status. Confirm `updated_at` is unchanged.
 8. To see the migration, point `DATABASE_URL` at a copy of a pre-C1 SQLite file and start the server once. The original rows remain, the new columns are null, each old row has one `created` event, `PRAGMA user_version` is `1`, and a `*.c1-premigration-*.db` file sits beside the database. Start the server again and confirm that file was not copied a second time.
 
+## Authentication (Phase D1A)
+
+Accounts have one of three roles: `staff`, `student_employee`, or `student`. The API checks the role on the server. `GET /api/health` and `POST /api/auth/login` are public. Everything under `/api/requests`, plus logout and `/api/auth/me`, requires a session. A missing or rejected session is HTTP 401 with `{"detail":"Not authenticated."}`. A role that may not perform the action is HTTP 403 with `{"detail":"Forbidden."}`. A student who asks for another person's request, or for a historical row with no owner, gets HTTP 404 `{"detail":"Request not found"}`, the same body as a missing id.
+
+| Role | Create | List and detail | Assign | Status | Note | Activity |
+| --- | --- | --- | --- | --- | --- | --- |
+| staff | Unowned intake (`owner_user_id` null) | All rows, including historical | Yes | Yes | Read and edit | Full, including `actor_user_id` |
+| student_employee | No | All rows, without `clarification_note` | Yes | No | No | All event types, no note text, no `actor_user_id` |
+| student | Owns the new row | Own rows only | No | No | No | Own `created` and `status_changed` events, no actor and no assignee |
+
+`POST /api/auth/login` accepts `{"username","password"}`. Unknown user, wrong password, and inactive account all return HTTP 401 `{"detail":"Invalid username or password."}`. The session token is only in the `auk_session` cookie: HttpOnly, `SameSite=Lax`, `Path=/`, `Max-Age` equal to the absolute lifetime. `Secure` is off unless `AUK_COOKIE_SECURE` is true. Set that to true before serving the API over HTTPS. The database stores the SHA-256 hex digest of the cookie value, not the value itself. Login and `GET /api/auth/me` return `id`, `username`, `display_name`, `role`, `csrf_token`, and `staff_label` when the role is staff. They do not return the session token, the password, or the password hash.
+
+Logout and every other state-changing call must send that `csrf_token` in the `X-CSRF-Token` header. A missing or wrong token is HTTP 403. Login does not use that header. If the request includes an `Origin` header, it must be one of the trusted origins; a curl command that omits `Origin` is accepted. `POST /api/auth/logout` revokes the server session and clears the cookie.
+
+Create a local demo set only when you intend to sign in. From `backend/`, with the virtualenv activated:
+
+```bash
+python -m app.seed_demo_accounts
+```
+
+That creates six staff accounts (`hessa.demo`, `fay.demo`, `zainah.zakarneh.demo`, `anas.demo`, `mohammed.demo`, `nouriah.demo`), one student employee (`samira.employee.demo`), and two students (`layla.student.demo`, `omar.student.demo`). Display names include the word Demo. Staff labels stay the six assignment labels. If `AUK_DEMO_PASSWORD` is set, that value is used and is not printed. Otherwise one random password is printed once and marked `LOCAL-DEVELOPMENT-ONLY`. Running the command again does not change existing passwords. `--reset-passwords` replaces the password on those demo usernames only. The command refuses to run when `AUK_ENV=production` or `AUK_PRODUCTION` is true. It is not run on API startup.
+
+Example, after seeding. Replace the password and the CSRF token. Do not commit either.
+
+```bash
+curl -sS -c /tmp/auk.cookies -H 'Content-Type: application/json' \
+  -d '{"username":"hessa.demo","password":"<printed demo password>"}' \
+  http://127.0.0.1:8000/api/auth/login
+
+curl -sS -b /tmp/auk.cookies http://127.0.0.1:8000/api/auth/me
+
+curl -sS -b /tmp/auk.cookies -H 'Content-Type: application/json' \
+  -H 'X-CSRF-Token: <csrf_token from login or /me>' \
+  -d '{"status":"Pending"}' \
+  -X PATCH http://127.0.0.1:8000/api/requests/1/status
+
+curl -sS -b /tmp/auk.cookies -H 'X-CSRF-Token: <csrf_token>' \
+  -X POST http://127.0.0.1:8000/api/auth/logout
+```
+
+Trusted browser origins come from `AUK_CORS_ORIGINS` (or `CORS_ORIGINS` when the new name is unset). The default is `http://localhost:5173` and `http://127.0.0.1:5173`. Credentials are allowed. `*` is rejected. Allowed methods are GET, POST, PUT, PATCH, DELETE, and OPTIONS. Allowed headers are `Accept`, `Content-Type`, and `X-CSRF-Token`.
+
+There is no login rate limit and no account lockout. There is no Microsoft sign-in. See `docs/DECISIONS.md`.
+
 ## Configuration
 
 | Variable | Where | Default |
 | --- | --- | --- |
 | `DATABASE_URL` | backend | SQLite file `backend/data/auk_student_life.db` |
 | `APP_NAME`, `APP_VERSION` | backend | Foundation app name and `0.1.0` |
+| `AUK_CORS_ORIGINS` | backend | Unset. When unset, `CORS_ORIGINS` is used. |
 | `CORS_ORIGINS` | backend | `http://localhost:5173`, `http://127.0.0.1:5173` |
+| `AUK_COOKIE_SECURE` | backend | `false`. Set `true` for HTTPS. |
+| `AUK_SESSION_TTL_SECONDS` | backend | `28800` (8 hours), absolute expiry |
+| `AUK_SESSION_IDLE_TIMEOUT_SECONDS` | backend | `0` (idle timeout off) |
+| `AUK_DEMO_PASSWORD` | seed command only | Unset. A random password is printed once. |
+| `AUK_ENV` / `AUK_PRODUCTION` | seed command | Unset. `production` or true refuses seeding. |
 | `VITE_API_BASE_URL` | frontend | Empty; browser calls same-origin `/api` |
 | `DEV_PROXY_TARGET` | frontend dev server | `http://127.0.0.1:8000` |
 
 ## Scope
 
-Phase A is the shell, health endpoint, and SQLite initialization. Phase B1 is the request table and the create, list, and detail endpoints. Phase B2 is the Create Request page. Phase B3 is the request list, search, filters, and detail page. Phase C1 is the assignment, note, status, and activity API. Phase C2 is the request-management screen and the assignee column on the list. Follow-ups, reports, roles, and authentication are not in this phase. The Phase C1 routes must be protected before any deployment. The note field on the screen does not make that note private. See `docs/DECISIONS.md` and `HANDOFF.md`.
+Phase A is the shell, health endpoint, and SQLite initialization. Phase B1 is the request table and the create, list, and detail endpoints. Phase B2 is the Create Request page. Phase B3 is the request list, search, filters, and detail page. Phase C1 is the assignment, note, status, and activity API. Phase C2 is the request-management screen and the assignee column on the list. Phase D1A is backend authentication and authorization. Follow-ups, reports, and a signed-in frontend are not in this phase. The note field on the current screen is not what hides the note. The API omits `clarification_note` for every role except staff. See `docs/DECISIONS.md` and `HANDOFF.md`.

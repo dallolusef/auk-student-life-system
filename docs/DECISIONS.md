@@ -220,3 +220,73 @@ Activity is its own request, `GET /api/requests/{id}/activity`. It loads when th
 The textarea is the only place the screen shows `clarification_note`. Activity rows are not given the note, and the list page does not render it. That is a display choice. `RequestRead` still includes the note on create, list, and detail, and any caller who can reach the process can read and change it. The helper text on the field says it is intended for Student Life employees and that this demo does not control access. Do not describe that as a secure or staff-only note. Hiding it from students has to be a server rule once roles exist. The same limit applies to the list hiding contact and description.
 
 Assignee names and statuses are the constants `REQUEST_ASSIGNEES` and `REQUEST_STATUSES` in `frontend/src/lib/requests.ts`. The Unassigned option is a select value that maps to `null` and is not sent as a name. No new npm package was added. The screen uses the select, textarea, card, and button components already in `frontend/src/components/ui`.
+
+## Phase D1A — backend authentication and authorization
+
+Phase D1A is server-side only. The Phase C2 frontend is unchanged and does not send a session, so its request calls are HTTP 401 until a later frontend phase. There is no Microsoft Entra ID or Graph client. There is no new dashboard, report, resolution workflow, or meeting workflow.
+
+### Password hashing
+
+`argon2-cffi` 25.1.0 is the hasher. passlib is not a dependency. `PasswordHasher()` is used with its defaults: argon2id, time cost 3, memory cost 65536 KiB, parallelism 4, hash length 32, salt length 16. `backend/requirements.txt` remains a full freeze, so the hasher's transitive packages are pinned too: `argon2-cffi-bindings` 26.2.0, `cffi` 2.1.1, and `pycparser` 3.12. Those three are not called directly.
+
+An unknown username is verified against a dummy argon2 hash so the failure still does the slow check. An inactive account is verified against its real hash and then rejected. All three failures return the same HTTP 401 body, `{"detail":"Invalid username or password."}`. The timing is similar, not a fixed cycle count. Argon2 itself is not constant-time to the byte.
+
+### Sessions
+
+The cookie name is `auk_session`. The value is `secrets.token_urlsafe(32)`. The `sessions.token_hash` column stores only the SHA-256 hex digest. Logout and expiry checks compare that digest. The raw token is not in the JSON body and is not logged by this code.
+
+`Secure` follows `AUK_COOKIE_SECURE`, default false, so local `http://127.0.0.1` works. It must be true when the API is served over HTTPS. `HttpOnly`, `SameSite=Lax`, and `Path=/` are always set. `Max-Age` is `AUK_SESSION_TTL_SECONDS`, default 28800 (8 hours). That is an absolute expiry stored in `expires_at`. `AUK_SESSION_IDLE_TIMEOUT_SECONDS` defaults to 0, which disables the idle check. A positive value rejects a session whose `last_seen_at` is older than that many seconds. Expired rows are deleted when a request presents them, and other expired rows are deleted in the same check. A revoked row is left in place so a second use is still a rejection rather than a missing row.
+
+Login always inserts a new session. If the request already had a session cookie, that one session is revoked. Other sessions for the same account stay valid until they expire or that client logs out. A failed login does not revoke anything. A session whose account is inactive is revoked on the next request, so turning the account back on does not resume it. `last_seen_at` is updated only after a state-changing request passes the CSRF check, so a rejected mutation does not extend an idle window.
+
+`GET /api/auth/me` has to return the CSRF token on a later call. A hash cannot be turned back into that token, so `sessions.csrf_token` stores the secret. The session bearer token remains hashed. The CSRF secret is useless without the cookie, and cross-origin script reads of `/api/auth/me` are blocked by the explicit CORS list plus `SameSite=Lax`. Comparison of the header uses `hmac.compare_digest`.
+
+### CSRF and CORS
+
+Login does not require `X-CSRF-Token`. `SameSite=Lax` keeps the cookie off cross-site POST, and a present `Origin` must be on the trusted list. A missing `Origin` is allowed so curl and same-site non-browser clients work. Logout, request creation, and the PATCH routes require the header. A missing, empty, oversized, or mismatched token is HTTP 403 `{"detail":"CSRF validation failed."}`. On those routes the Origin check runs before the cookie check, so a cross-site mutation with an untrusted `Origin` is HTTP 403 even when no session is present.
+
+`AUK_CORS_ORIGINS` is the trusted list. When it is unset, `CORS_ORIGINS` is still read, which keeps an existing local `.env` working. The default is `http://localhost:5173` and `http://127.0.0.1:5173`. `allow_credentials` is true. `*` raises at startup. Methods are GET, POST, PUT, PATCH, DELETE, and OPTIONS. Headers are `Accept`, `Content-Type`, and `X-CSRF-Token`. The same list is the Origin allow-list.
+
+`/docs`, `/redoc`, and `/openapi.json` stay public. They describe the API and do not read request rows. That is a limitation, not an account boundary.
+
+### Roles and response schemas
+
+| Role | Create | List and detail | Assignment | Status | Note | Activity |
+| --- | --- | --- | --- | --- | --- | --- |
+| staff | Unowned intake | All rows, including null owners | Yes | Yes | Read and edit | Full, including `actor_user_id` |
+| student_employee | HTTP 403 | All rows | Yes | HTTP 403 | HTTP 403 | All event types, no note text, no `actor_user_id` |
+| student | Owner is the session user | Own `owner_user_id` only | HTTP 403 | HTTP 403 | HTTP 403 | Own `created` and `status_changed` only, no actor fields |
+
+`RequestReadStaff`, `RequestReadStudentEmployee`, and `RequestReadStudent` are separate models. The note is a field only on the staff model, so a student or student-employee response cannot contain it as null. The student model also omits `assigned_to`, `assignee_display_name`, and `owner_user_id`. Staff and student employees see `assignee_display_name` from the staff account whose `staff_label` matches `assigned_to`, or null when no account has that label.
+
+Students asking for another student's request, or for a historical row, get HTTP 404 with `{"detail":"Request not found"}`. That is the same body as a missing id, so the id is not confirmed. Assignment, status, and note check the role before loading the row, so a student receives HTTP 403 for those actions whether or not the id exists.
+
+List filters still go through `apply_request_filters`. A student passes `owner_user_id`. Staff and student employees pass none, which does not add an owner predicate. Null owners therefore stay visible to staff and student employees and invisible to students. `q`, `category`, `status`, `limit`, and `offset` are unchanged.
+
+`RequestCreate` still uses `extra='forbid'`. `owner_user_id`, `actor`, and `actor_user_id` are not fields, so a client that sends them gets HTTP 422. The owner and the actor are taken from the session inside the handler.
+
+Staff may create a row with `owner_user_id` null. That keeps the Phase B2 intake flow, where a staff member records a request before a student account owns it. A student employee may not create. This is a product choice for Yousef to confirm. The alternative, blocking staff creation, would remove the current intake path. The alternative of letting a student employee create would need a rule for who owns that row, which this phase does not have.
+
+Student activity omits assignment events because those values are staff labels, and it omits actor identity. Student employees see assignment and status values, and they see `actor` so a `demo-system` row stays distinguishable from a username recorded later. They do not see `actor_user_id`. Note text is not an event value for any role.
+
+### Staff labels
+
+`requests.assigned_to` is unchanged. Existing values stay. The assignment body is still the label, not a user id. Each of the six labels can belong to one staff row through `users.staff_label`, which is unique and required for `role = 'staff'` and null for every other role. The API does not require a matching account before it stores a label. Historical rows and a database that has not been seeded can still be assigned. The display name is null until the account exists. The trade-off is that the label is not a foreign key: a later rename of a label would not cascade, and the link is informational. Dropping or renaming `assigned_to` would have rewritten history, so it was not done.
+
+### Activity actors and the table rebuild
+
+Version 1 had `CHECK (actor = 'demo-system')`. SQLite cannot drop that check with `ALTER TABLE`. Version 2 rebuilds `request_events` inside the migration transaction: copy the referenced tables into a separate metadata so the foreign keys render, create `request_events_v2` without indexes, copy every row with `actor_type = 'system'` and `actor_user_id` null, compare counts, run `PRAGMA integrity_check` and `PRAGMA foreign_key_check`, drop the old table, rename, and recreate `ix_request_events_request_id` and `ix_request_events_actor_user_id`. A table that already has `actor_user_id` and `actor_type` is not rebuilt. A row whose actor is not `demo-system` aborts the rebuild. `ALTER TABLE ADD COLUMN` was not enough because of the old check.
+
+New API events set `actor` to the username, `actor_type` to `user`, and `actor_user_id` to the session user. The username is a snapshot. The client cannot send it. Historical and backfill rows stay `demo-system` / `system` / null. The backfill still runs and still skips a request that already has a `created` event.
+
+No `UPDATE` or `DELETE` trigger was added. The API has no update or delete route for events. A trigger would also reject the activity ordering test, which rewrites one fixture timestamp to prove the list is ordered by `created_at` rather than insert order. Append-only is therefore an API rule, not a SQLite trigger.
+
+### Migration
+
+`PRAGMA user_version` 2 is the D1A schema. The runner applies version 1 and then version 2 in the caller's transaction. A version that is already above 2 is left alone. The runner never writes a lower version. Fresh databases, pre-C1 files (version 0, chained through version 1), and version 1 files all end at version 2 when they start below it. Startup still copies a pre-C1 file to `*.c1-premigration-*.db` and, separately, copies a file that is not yet version 2 to `*.d1a-premigration-*.db`. A second startup does not write another copy. Neither copy deletes the original. `init_db` does not insert users.
+
+`requests.owner_user_id` is a nullable foreign key added with `ALTER TABLE` on an existing file, so historical rows stay null. Ownership is never inferred from `student_name`, `student_id`, or `student_contact`.
+
+### What this phase does not do
+
+No login rate limit, no lockout, no password-reset flow, no account-management API, and no second factor. Session fixation protection is the rotation described above, not a revocation of every device. OpenAPI docs are unauthenticated. The frontend from Phase C2 will keep receiving 401 on request routes until it learns the cookie and the CSRF header. Demo passwords exist only when someone runs the seed command, and only for local development.

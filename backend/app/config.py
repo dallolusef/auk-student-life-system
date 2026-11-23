@@ -47,9 +47,70 @@ def get_database_url() -> str:
     return raw
 
 
+COOKIE_NAME = "auk_session"
+DEFAULT_SESSION_TTL_SECONDS = 8 * 60 * 60
+_TRUE_VALUES = {"1", "true", "yes", "on"}
+
+
 def get_cors_origins() -> list[str]:
-    raw = os.getenv(
-        "CORS_ORIGINS",
-        "http://localhost:5173,http://127.0.0.1:5173",
-    )
-    return [origin.strip() for origin in raw.split(",") if origin.strip()]
+    """Trusted browser origins for CORS and for the Origin check.
+
+    ``AUK_CORS_ORIGINS`` wins when it is set. ``CORS_ORIGINS`` remains as the
+    Phase A name so an existing local ``.env`` still works. ``*`` is rejected
+    because credentialed CORS cannot use a wildcard.
+    """
+    raw = os.getenv("AUK_CORS_ORIGINS")
+    if raw is None:
+        raw = os.getenv(
+            "CORS_ORIGINS",
+            "http://localhost:5173,http://127.0.0.1:5173",
+        )
+    origins = [origin.strip() for origin in raw.split(",") if origin.strip()]
+    if any(origin == "*" for origin in origins):
+        raise RuntimeError(
+            "CORS origins must not include * while cookies are used. "
+            "Set AUK_CORS_ORIGINS to explicit origins."
+        )
+    return origins
+
+
+def cookie_secure() -> bool:
+    """Whether the session cookie sets ``Secure``.
+
+    Default is false so local ``http://127.0.0.1`` works. Set
+    ``AUK_COOKIE_SECURE=true`` whenever the API is served over HTTPS.
+    """
+    return os.getenv("AUK_COOKIE_SECURE", "false").strip().lower() in _TRUE_VALUES
+
+
+def session_ttl_seconds() -> int:
+    """Absolute session lifetime in seconds. Default is 8 hours."""
+    raw = os.getenv("AUK_SESSION_TTL_SECONDS", str(DEFAULT_SESSION_TTL_SECONDS))
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise RuntimeError("AUK_SESSION_TTL_SECONDS must be an integer") from exc
+    if value <= 0:
+        raise RuntimeError("AUK_SESSION_TTL_SECONDS must be positive")
+    return value
+
+
+def session_idle_timeout_seconds() -> int | None:
+    """Idle timeout in seconds. ``0`` or unset disables it."""
+    raw = os.getenv("AUK_SESSION_IDLE_TIMEOUT_SECONDS", "0").strip()
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise RuntimeError("AUK_SESSION_IDLE_TIMEOUT_SECONDS must be an integer") from exc
+    if value < 0:
+        raise RuntimeError("AUK_SESSION_IDLE_TIMEOUT_SECONDS must be zero or positive")
+    if value == 0:
+        return None
+    return value
+
+
+def production_mode() -> bool:
+    """True when demo-account seeding must refuse to run."""
+    if os.getenv("AUK_PRODUCTION", "").strip().lower() in _TRUE_VALUES:
+        return True
+    return os.getenv("AUK_ENV", "").strip().lower() == "production"

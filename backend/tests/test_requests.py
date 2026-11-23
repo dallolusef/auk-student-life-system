@@ -7,7 +7,6 @@ fixture, which points ``DATABASE_URL`` at a temporary file.
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 
@@ -17,7 +16,6 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
 from app import database
-from app.main import app, lifespan
 from app.models import (
     DESCRIPTION_MAX_LENGTH,
     STUDENT_CONTACT_MAX_LENGTH,
@@ -28,6 +26,7 @@ from app.models import (
     RequestStatus,
     StudentRequest,
 )
+from tests.api_client import _request, _run
 
 REQUIRED_FIELDS = (
     "student_name",
@@ -57,38 +56,6 @@ def _payload(**overrides: object) -> dict[str, object]:
     return body
 
 
-async def _request(
-    method: str,
-    path: str,
-    *,
-    json: dict[str, object] | None = None,
-    params: dict[str, object] | None = None,
-    headers: dict[str, str] | None = None,
-) -> httpx.Response:
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(
-        transport=transport,
-        base_url="http://testserver",
-    ) as client:
-        response = await client.request(
-            method,
-            path,
-            json=json,
-            params=params,
-            headers=headers,
-        )
-        await response.aread()
-        return response
-
-
-def _run(scenario):
-    async def _wrapped():
-        async with lifespan(app):
-            return await scenario()
-
-    return asyncio.run(_wrapped())
-
-
 def _parse_utc(value: str) -> datetime:
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     assert parsed.utcoffset() == timedelta(0)
@@ -114,8 +81,9 @@ def test_create_request_returns_201() -> None:
     assert response.status_code == 201
     assert response.headers["content-type"].startswith("application/json")
     assert response.headers["access-control-allow-origin"] == "http://127.0.0.1:5173"
-    # Phase C1 adds assigned_to and clarification_note to RequestRead.
-    # Both are server-owned and null until a mutation route sets them.
+    # Staff responses include assignment display fields and the note.
+    # Both assignment fields are null until a mutation route sets them.
+    # Staff intake leaves owner_user_id null.
     assert set(body) == {
         "id",
         "student_name",
@@ -126,12 +94,16 @@ def test_create_request_returns_201() -> None:
         "description",
         "status",
         "assigned_to",
+        "assignee_display_name",
         "clarification_note",
+        "owner_user_id",
         "created_at",
         "updated_at",
     }
     assert body["assigned_to"] is None
+    assert body["assignee_display_name"] is None
     assert body["clarification_note"] is None
+    assert body["owner_user_id"] is None
     assert isinstance(body["id"], int)
     assert body["id"] >= 1
     assert body["student_name"] == "Fictional Student"

@@ -39,9 +39,11 @@ class RequestCreate(BaseModel):
     """Fields a client may send when creating a request.
 
     ``id``, ``status``, ``assigned_to``, ``clarification_note``,
-    ``created_at``, and ``updated_at`` are server-owned. Any extra field,
-    including those, is rejected. The accepted body is still the six Phase B1
-    fields.
+    ``owner_user_id``, ``actor``, ``actor_user_id``, ``created_at``, and
+    ``updated_at`` are server-owned. Any extra field, including those, is
+    rejected. The accepted body is still the six Phase B1 fields. The owner
+    is taken from the session when the caller is a student, and is left null
+    when the caller is staff.
     """
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
@@ -206,3 +208,107 @@ class RequestListResponse(BaseModel):
     )
     limit: int
     offset: int
+
+
+class LoginRequest(BaseModel):
+    """Username and password. The password is not stripped or logged."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    username: str = Field(min_length=1, max_length=32)
+    password: str = Field(min_length=1, max_length=256)
+
+    @field_validator("username", mode="before")
+    @classmethod
+    def strip_username(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+
+class _RequestReadBase(BaseModel):
+    """Fields every role may see on a request they are allowed to read."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    student_name: str
+    student_id: str
+    student_contact: str
+    category: RequestCategory
+    subject: str
+    description: str
+    status: RequestStatus
+    created_at: datetime
+    updated_at: datetime
+
+
+class RequestReadStudent(_RequestReadBase):
+    """A student's own request.
+
+    ``assigned_to``, ``assignee_display_name``, ``clarification_note``, and
+    ``owner_user_id`` are omitted. Assignee labels are staff names, and the
+    note is staff-only.
+    """
+
+
+class RequestReadStudentEmployee(_RequestReadBase):
+    """Queue row for a student employee.
+
+    Assignment and status are visible. ``clarification_note`` is not a field
+    on this model, so it cannot be serialized as null.
+    """
+
+    assigned_to: RequestAssignee | None = None
+    assignee_display_name: str | None = None
+    owner_user_id: int | None = None
+
+
+class RequestReadStaff(RequestReadStudentEmployee):
+    """Full request, including the internal note, for staff."""
+
+    clarification_note: str | None = None
+
+
+class RequestEventReadStudent(BaseModel):
+    """Created and status events for the owning student.
+
+    Actor identity and assignment events are omitted. Assignment events would
+    carry staff labels in ``previous_value`` and ``new_value``.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    request_id: int
+    event_type: Literal["created", "status_changed"]
+    previous_value: str | None = None
+    new_value: str | None = None
+    created_at: datetime
+
+
+class RequestEventReadStudentEmployee(BaseModel):
+    """Activity a student employee may see.
+
+    Includes created, assignment, and status events. ``actor`` is
+    ``demo-system`` or the username recorded at the time, so historical
+    system rows stay distinguishable. ``actor_user_id`` is omitted. Event
+    values are labels and statuses, never note text.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    request_id: int
+    event_type: RequestEventType
+    previous_value: str | None = None
+    new_value: str | None = None
+    actor: str
+    actor_type: Literal["system", "user"]
+    created_at: datetime
+
+
+class RequestEventReadStaff(RequestEventReadStudentEmployee):
+    """Full activity row, including the acting account id when there is one."""
+
+    actor_user_id: int | None = None

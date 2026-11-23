@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 
 from app.database import init_db
 from app.migrate import SCHEMA_VERSION, apply_schema_migrations
@@ -180,6 +180,16 @@ def test_init_db_migrates_a_b3_file_and_is_idempotent(tmp_path, monkeypatch) -> 
     ]
     with sqlite3.connect(db_file) as connection:
         assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        assert connection.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+        assert connection.execute(
+            "SELECT owner_user_id FROM requests ORDER BY id"
+        ).fetchall() == [(None,), (None,)]
+        assert connection.execute(
+            "SELECT actor, actor_type, actor_user_id FROM request_events ORDER BY id"
+        ).fetchall() == [
+            ("demo-system", "system", None),
+            ("demo-system", "system", None),
+        ]
         table_sql = connection.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'requests'"
         ).fetchone()[0]
@@ -192,9 +202,11 @@ def test_init_db_migrates_a_b3_file_and_is_idempotent(tmp_path, monkeypatch) -> 
             ).fetchone()[0]
             == 1
         )
+    assert len(list(tmp_path.glob("b3.d1a-premigration-*.db"))) == 1
 
     init_db(url)
     assert len(list(tmp_path.glob("b3.c1-premigration-*.db"))) == 1
+    assert len(list(tmp_path.glob("b3.d1a-premigration-*.db"))) == 1
     assert _request_rows(db_file) == migrated
     assert len(_events(db_file)) == 2
     with sqlite3.connect(db_file) as connection:
@@ -262,7 +274,11 @@ def test_migration_runner_creates_events_without_create_all(tmp_path) -> None:
         engine.dispose()
 
     assert "request_events" in _table_names(db_file)
-    assert _column_names(db_file, "requests")[-2:] == ["assigned_to", "clarification_note"]
+    assert _column_names(db_file, "requests")[-3:] == [
+        "assigned_to",
+        "clarification_note",
+        "owner_user_id",
+    ]
     assert len(_events(db_file)) == 2
     with sqlite3.connect(db_file) as connection:
         assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
@@ -293,3 +309,231 @@ def test_fresh_database_has_the_same_column_names_as_a_migrated_file(tmp_path, m
         assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         assert connection.execute("SELECT 1").fetchone()[0] == 1
     assert list(tmp_path.glob("fresh.c1-premigration-*.db")) == []
+    assert list(tmp_path.glob("fresh.d1a-premigration-*.db")) == []
+
+
+# Schema captured from a fresh Phase C1 database (PRAGMA user_version = 1).
+_V1_REQUESTS_SQL = """
+CREATE TABLE requests (
+    id INTEGER NOT NULL,
+    student_name VARCHAR(200) NOT NULL,
+    student_id VARCHAR(32) NOT NULL,
+    student_contact VARCHAR(254) NOT NULL,
+    category VARCHAR(64) NOT NULL,
+    subject VARCHAR(200) NOT NULL,
+    description VARCHAR(4000) NOT NULL,
+    status VARCHAR(40) NOT NULL,
+    assigned_to VARCHAR(32),
+    clarification_note VARCHAR(2000),
+    created_at DATETIME NOT NULL,
+    updated_at DATETIME NOT NULL,
+    PRIMARY KEY (id),
+    CONSTRAINT ck_requests_category CHECK (category IN (
+        'Clubs & Organizations', 'Student Employment', 'Allowances & Payments',
+        'Student Activities & Events', 'General Student Life Inquiries', 'Other Requests'
+    )),
+    CONSTRAINT ck_requests_status CHECK (status IN (
+        'New', 'Pending', 'In Progress', 'Awaiting Student Response', 'Resolved'
+    )),
+    CONSTRAINT ck_requests_student_name_nonempty CHECK (length(trim(student_name)) > 0),
+    CONSTRAINT ck_requests_student_id_nonempty CHECK (length(trim(student_id)) > 0),
+    CONSTRAINT ck_requests_student_contact_nonempty CHECK (length(trim(student_contact)) > 0),
+    CONSTRAINT ck_requests_subject_nonempty CHECK (length(trim(subject)) > 0),
+    CONSTRAINT ck_requests_description_nonempty CHECK (length(trim(description)) > 0),
+    CONSTRAINT ck_requests_assigned_to CHECK (
+        assigned_to IS NULL OR assigned_to IN (
+            'Hessa', 'Fay', 'Zainah Zakarneh', 'Anas', 'Mohammed', 'Nouriah'
+        )
+    ),
+    CONSTRAINT ck_requests_clarification_note_length CHECK (
+        clarification_note IS NULL OR length(clarification_note) <= 2000
+    )
+)
+"""
+
+_V1_EVENTS_SQL = """
+CREATE TABLE request_events (
+    id INTEGER NOT NULL,
+    request_id INTEGER NOT NULL,
+    event_type VARCHAR(40) NOT NULL,
+    previous_value VARCHAR(64),
+    new_value VARCHAR(64),
+    actor VARCHAR(32) NOT NULL,
+    created_at DATETIME NOT NULL,
+    PRIMARY KEY (id),
+    CONSTRAINT ck_request_events_event_type CHECK (
+        event_type IN ('created', 'assignment_changed', 'status_changed')
+    ),
+    CONSTRAINT ck_request_events_actor CHECK (actor = 'demo-system'),
+    FOREIGN KEY(request_id) REFERENCES requests (id)
+)
+"""
+
+_V1_REQUEST_ROW = (
+    7,
+    "Fictional Historical Student",
+    "00077777",
+    "historical.student@example.test",
+    "Student Employment",
+    "Fictional historical assignment",
+    "Row written under schema version 1. No real student is involved.",
+    "In Progress",
+    "Fay",
+    "Fictional historical note",
+    "2026-04-04 10:00:00.000000",
+    "2026-04-04 11:00:00.000000",
+)
+
+
+def _write_v1_database(path: Path) -> None:
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute(_V1_REQUESTS_SQL)
+        connection.execute(_V1_EVENTS_SQL)
+        connection.execute(
+            "CREATE INDEX ix_request_events_request_id ON request_events (request_id)"
+        )
+        connection.execute(
+            """
+            INSERT INTO requests (
+                id, student_name, student_id, student_contact, category, subject,
+                description, status, assigned_to, clarification_note, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            _V1_REQUEST_ROW,
+        )
+        connection.execute(
+            """
+            INSERT INTO request_events (
+                id, request_id, event_type, previous_value, new_value, actor, created_at
+            ) VALUES (3, 7, 'created', NULL, 'New', 'demo-system', '2026-04-04 10:00:00.000000')
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO request_events (
+                id, request_id, event_type, previous_value, new_value, actor, created_at
+            ) VALUES (4, 7, 'assignment_changed', NULL, 'Fay', 'demo-system', '2026-04-04 11:00:00.000000')
+            """
+        )
+        connection.execute("PRAGMA user_version = 1")
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def test_v1_database_migrates_to_v2_without_losing_rows(tmp_path, monkeypatch) -> None:
+    db_file = tmp_path / "v1.db"
+    _write_v1_database(db_file)
+    url = "sqlite:///" + db_file.resolve().as_posix()
+    monkeypatch.setenv("DATABASE_URL", url)
+
+    init_db(url)
+
+    backups = list(tmp_path.glob("v1.d1a-premigration-*.db"))
+    assert len(backups) == 1
+    with sqlite3.connect(backups[0]) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert "owner_user_id" not in _column_names(backups[0], "requests")
+        event_sql = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'request_events'"
+        ).fetchone()[0]
+        assert "actor = 'demo-system'" in event_sql
+        assert connection.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 1
+        assert connection.execute("SELECT COUNT(*) FROM request_events").fetchone()[0] == 2
+
+    with sqlite3.connect(db_file) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        stored = connection.execute(
+            """
+            SELECT id, student_name, student_id, status, assigned_to, clarification_note, owner_user_id
+            FROM requests
+            """
+        ).fetchone()
+        assert stored == (
+            7,
+            "Fictional Historical Student",
+            "00077777",
+            "In Progress",
+            "Fay",
+            "Fictional historical note",
+            None,
+        )
+        events = connection.execute(
+            """
+            SELECT id, request_id, event_type, previous_value, new_value, actor,
+                   actor_type, actor_user_id
+            FROM request_events
+            ORDER BY id
+            """
+        ).fetchall()
+        assert events == [
+            (3, 7, "created", None, "New", "demo-system", "system", None),
+            (4, 7, "assignment_changed", None, "Fay", "demo-system", "system", None),
+        ]
+        assert connection.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+        assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        try:
+            connection.execute(
+                """
+                INSERT INTO request_events (
+                    request_id, event_type, previous_value, new_value, actor,
+                    actor_type, actor_user_id, created_at
+                ) VALUES (7, 'status_changed', 'In Progress', 'Resolved', 'not-a-user', 'user', NULL,
+                          '2026-04-05 00:00:00')
+                """
+            )
+            connection.commit()
+        except sqlite3.IntegrityError:
+            connection.rollback()
+        else:
+            raise AssertionError("user event without actor_user_id was accepted")
+        assert connection.execute("SELECT COUNT(*) FROM request_events").fetchone()[0] == 2
+
+    init_db(url)
+    assert len(list(tmp_path.glob("v1.d1a-premigration-*.db"))) == 1
+    with sqlite3.connect(db_file) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        assert connection.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 1
+        assert connection.execute("SELECT COUNT(*) FROM request_events").fetchone()[0] == 2
+        connection.execute("PRAGMA user_version = 7")
+        connection.commit()
+
+    init_db(url)
+    with sqlite3.connect(db_file) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert connection.execute("SELECT assigned_to FROM requests").fetchone()[0] == "Fay"
+
+    fresh = tmp_path / "fresh-compare.db"
+    init_db("sqlite:///" + fresh.resolve().as_posix())
+    assert _column_signature(fresh, "request_events") == _column_signature(db_file, "request_events")
+    assert _column_signature(fresh, "users") == _column_signature(db_file, "users")
+    assert _column_signature(fresh, "sessions") == _column_signature(db_file, "sessions")
+
+
+def test_migration_runner_upgrades_v1_without_create_all(tmp_path) -> None:
+    db_file = tmp_path / "runner-v1.db"
+    _write_v1_database(db_file)
+    url = "sqlite:///" + db_file.resolve().as_posix()
+    engine = create_engine(url)
+    try:
+        with engine.begin() as connection:
+            apply_schema_migrations(connection)
+        with engine.begin() as connection:
+            apply_schema_migrations(connection)
+            version = connection.execute(text("PRAGMA user_version")).scalar_one()
+    finally:
+        engine.dispose()
+
+    assert int(version) == SCHEMA_VERSION
+    with sqlite3.connect(db_file) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 1
+        assert connection.execute("SELECT COUNT(*) FROM request_events").fetchone()[0] == 2
+        assert "users" in {
+            row[0]
+            for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+        assert connection.execute(
+            "SELECT actor FROM request_events ORDER BY id"
+        ).fetchall() == [("demo-system",), ("demo-system",)]

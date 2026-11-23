@@ -1,8 +1,10 @@
-"""SQLAlchemy models for a student-life request and its activity history.
+"""SQLAlchemy models for requests, activity, accounts, and sessions.
 
-Status values, demo assignee names, and activity event types are defined
-here so the database and the API share one set of names. Assignee names are
-temporary demo labels. They are not accounts.
+Status values, assignee labels, and activity event types are defined here so
+the database and the API share one set of names. ``assigned_to`` still stores
+one of the six staff labels. A staff account is linked to that label through
+``users.staff_label``. The label column is not renamed and is not itself a
+login.
 """
 
 from __future__ import annotations
@@ -10,7 +12,7 @@ from __future__ import annotations
 import enum
 from datetime import datetime, timezone
 
-from sqlalchemy import CheckConstraint, ForeignKey, Integer, String, event
+from sqlalchemy import Boolean, CheckConstraint, ForeignKey, Integer, String, UniqueConstraint, event
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import DateTime, TypeDecorator
 
@@ -28,9 +30,18 @@ CLARIFICATION_NOTE_MAX_LENGTH = 2000
 EVENT_TYPE_MAX_LENGTH = 40
 EVENT_VALUE_MAX_LENGTH = 64
 EVENT_ACTOR_MAX_LENGTH = 32
+USERNAME_MAX_LENGTH = 32
+DISPLAY_NAME_MAX_LENGTH = 200
+PASSWORD_HASH_MAX_LENGTH = 512
+ROLE_MAX_LENGTH = 32
+ACTOR_TYPE_MAX_LENGTH = 16
+TOKEN_HASH_MAX_LENGTH = 64
+CSRF_TOKEN_MAX_LENGTH = 128
 
-# Fixed label stored on every activity row. Not an authenticated identity.
+# Historical and migration-backfill label. New authenticated events do not use it.
 DEMO_ACTOR = "demo-system"
+ACTOR_TYPE_SYSTEM = "system"
+ACTOR_TYPE_USER = "user"
 
 
 class RequestCategory(str, enum.Enum):
@@ -57,8 +68,9 @@ class RequestStatus(str, enum.Enum):
 class RequestAssignee(str, enum.Enum):
     """Temporary demo assignees. Values are the stored and API strings.
 
-    These names are not linked to user accounts. The same tuple is the
-    Pydantic allow-list and the database CHECK.
+    The same tuple is the Pydantic allow-list, the ``requests.assigned_to``
+    CHECK, and the only values allowed in ``users.staff_label``. The column
+    on ``requests`` stays a label so existing rows are unchanged.
     """
 
     HESSA = "Hessa"
@@ -67,6 +79,14 @@ class RequestAssignee(str, enum.Enum):
     ANAS = "Anas"
     MOHAMMED = "Mohammed"
     NOURIAH = "Nouriah"
+
+
+class UserRole(str, enum.Enum):
+    """Account roles enforced by the API."""
+
+    STAFF = "staff"
+    STUDENT_EMPLOYEE = "student_employee"
+    STUDENT = "student"
 
 
 class RequestEventType(str, enum.Enum):
@@ -117,6 +137,7 @@ _CATEGORY_SQL = _sql_string_list(tuple(item.value for item in RequestCategory))
 _STATUS_SQL = _sql_string_list(tuple(item.value for item in RequestStatus))
 _ASSIGNEE_SQL = _sql_string_list(tuple(item.value for item in RequestAssignee))
 _EVENT_TYPE_SQL = _sql_string_list(tuple(item.value for item in RequestEventType))
+_ROLE_SQL = _sql_string_list(tuple(item.value for item in UserRole))
 
 
 class StudentRequest(Base):
@@ -188,6 +209,13 @@ class StudentRequest(Base):
         nullable=True,
         default=None,
     )
+    # Null for historical rows and for staff intake. Never inferred from names.
+    owner_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id"),
+        nullable=True,
+        default=None,
+        index=True,
+    )
     created_at: Mapped[datetime] = mapped_column(UtcDateTime(), nullable=False, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
         UtcDateTime(),
@@ -205,11 +233,80 @@ def _stamp_request_on_insert(_mapper: object, _connection: object, target: Stude
     target.updated_at = now
 
 
+class User(Base):
+    """One local account. Passwords are stored only as argon2 hashes."""
+
+    __tablename__ = "users"
+    __table_args__ = (
+        UniqueConstraint("username", name="uq_users_username"),
+        UniqueConstraint("staff_label", name="uq_users_staff_label"),
+        CheckConstraint(
+            f"role IN ({_ROLE_SQL})",
+            name="ck_users_role",
+        ),
+        CheckConstraint(
+            "(role = 'staff' AND staff_label IS NOT NULL AND "
+            f"staff_label IN ({_ASSIGNEE_SQL})) OR "
+            "(role <> 'staff' AND staff_label IS NULL)",
+            name="ck_users_staff_label",
+        ),
+        CheckConstraint(
+            "length(trim(username)) > 0",
+            name="ck_users_username_nonempty",
+        ),
+        CheckConstraint(
+            "length(trim(display_name)) > 0",
+            name="ck_users_display_name_nonempty",
+        ),
+        CheckConstraint(
+            "length(password_hash) > 0",
+            name="ck_users_password_hash_nonempty",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    username: Mapped[str] = mapped_column(String(USERNAME_MAX_LENGTH), nullable=False)
+    display_name: Mapped[str] = mapped_column(String(DISPLAY_NAME_MAX_LENGTH), nullable=False)
+    role: Mapped[str] = mapped_column(String(ROLE_MAX_LENGTH), nullable=False)
+    password_hash: Mapped[str] = mapped_column(String(PASSWORD_HASH_MAX_LENGTH), nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime(), nullable=False, default=utc_now)
+    staff_label: Mapped[str | None] = mapped_column(
+        String(ASSIGNEE_MAX_LENGTH),
+        nullable=True,
+        default=None,
+    )
+
+
+class UserSession(Base):
+    """One server-side session.
+
+    ``token_hash`` is the SHA-256 hex digest of the cookie value. The raw
+    session token is never stored. ``csrf_token`` is the secret returned to
+    the signed-in caller so later state-changing requests can echo it.
+    """
+
+    __tablename__ = "sessions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
+    token_hash: Mapped[str] = mapped_column(String(TOKEN_HASH_MAX_LENGTH), nullable=False, unique=True)
+    csrf_token: Mapped[str] = mapped_column(String(CSRF_TOKEN_MAX_LENGTH), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime(), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(UtcDateTime(), nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(UtcDateTime(), nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(UtcDateTime(), nullable=True, default=None)
+
+
 class RequestEvent(Base):
     """One append-only activity row for a request.
 
-    ``actor`` is always ``demo-system``. That string labels the demo process.
-    It is not an authenticated user.
+    Historical rows keep ``actor`` ``demo-system``, ``actor_type`` ``system``,
+    and a null ``actor_user_id``. Rows written by the API use ``actor_type``
+    ``user``, the authenticated user's id, and that user's username in
+    ``actor``. The username is copied onto the row so the history does not
+    change if a display name is edited later. There is no update or delete
+    route for this table.
     """
 
     __tablename__ = "request_events"
@@ -219,7 +316,14 @@ class RequestEvent(Base):
             name="ck_request_events_event_type",
         ),
         CheckConstraint(
-            f"actor = '{DEMO_ACTOR}'",
+            f"actor_type IN ('{ACTOR_TYPE_SYSTEM}', '{ACTOR_TYPE_USER}')",
+            name="ck_request_events_actor_type",
+        ),
+        CheckConstraint(
+            f"(actor_type = '{ACTOR_TYPE_SYSTEM}' AND actor = '{DEMO_ACTOR}' "
+            "AND actor_user_id IS NULL) OR "
+            f"(actor_type = '{ACTOR_TYPE_USER}' AND actor_user_id IS NOT NULL "
+            f"AND actor <> '{DEMO_ACTOR}')",
             name="ck_request_events_actor",
         ),
     )
@@ -236,9 +340,17 @@ class RequestEvent(Base):
         nullable=True,
     )
     new_value: Mapped[str | None] = mapped_column(String(EVENT_VALUE_MAX_LENGTH), nullable=True)
-    actor: Mapped[str] = mapped_column(
-        String(EVENT_ACTOR_MAX_LENGTH),
+    actor: Mapped[str] = mapped_column(String(EVENT_ACTOR_MAX_LENGTH), nullable=False)
+    actor_type: Mapped[str] = mapped_column(
+        String(ACTOR_TYPE_MAX_LENGTH),
         nullable=False,
-        default=DEMO_ACTOR,
+        default=ACTOR_TYPE_SYSTEM,
+        server_default=ACTOR_TYPE_SYSTEM,
+    )
+    actor_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id"),
+        nullable=True,
+        default=None,
+        index=True,
     )
     created_at: Mapped[datetime] = mapped_column(UtcDateTime(), nullable=False, default=utc_now)

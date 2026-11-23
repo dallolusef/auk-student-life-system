@@ -1,9 +1,11 @@
 """SQLAlchemy 2.x setup for the local SQLite database.
 
 ``init_db`` creates the database file, runs ``create_all`` for missing tables,
-then runs the idempotent Phase C1 migration. ``create_all`` does not add
-columns to a table that already exists. The migration does that with
-``ALTER TABLE`` and does not drop ``requests``.
+then runs the idempotent migration through schema version 2. ``create_all``
+does not add columns to a table that already exists. The migration does that
+with ``ALTER TABLE`` and, when the activity actor check must change, rebuilds
+``request_events`` without deleting its rows. It does not drop ``requests``
+and it does not create accounts.
 """
 
 from __future__ import annotations
@@ -65,21 +67,27 @@ def init_engine(url: str | None = None) -> Engine:
 
 
 def init_db(url: str | None = None) -> Engine:
-    """Create the SQLite file, missing tables, and any pending C1 columns.
+    """Create the SQLite file, missing tables, and any pending schema changes.
 
     Importing the models registers them on ``Base`` before ``create_all``.
     ``create_all`` adds a missing table and does not drop rows or rewrite
-    ``requests``. The migration then adds C1 columns when they are absent,
-    backfills creation events, and stamps ``PRAGMA user_version``.
+    ``requests``. The migration then applies version 1 and version 2 when
+    needed, backfills creation events, and raises ``PRAGMA user_version``
+    without ever lowering it.
 
     Phase B1 set ``user_version`` back to 0 on every call. That write is
-    gone, so the pragma can mark schema version 1.
+    gone. This function does not create user accounts.
     """
     import app.models  # noqa: F401  Registers tables on Base.metadata.
-    from app.migrate import apply_schema_migrations, backup_legacy_sqlite_file
+    from app.migrate import (
+        apply_schema_migrations,
+        backup_legacy_sqlite_file,
+        backup_pre_v2_sqlite_file,
+    )
 
     database_url = url or get_database_url()
     backup_legacy_sqlite_file(database_url)
+    backup_pre_v2_sqlite_file(database_url)
     bound = init_engine(database_url)
     Base.metadata.create_all(bind=bound)
     with bound.begin() as connection:

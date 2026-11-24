@@ -4,11 +4,13 @@
 that already exists. Version 1 adds the Phase C1 columns, ``request_events``,
 and one ``created`` backfill row per request that does not already have one.
 Version 2 adds ``users``, ``sessions``, ``requests.owner_user_id``, and the
-activity actor columns.
+activity actor columns. Version 3 adds nullable ``users.student_id`` and
+``users.student_email`` plus unique indexes. It does not fill those columns
+and it does not rewrite requests or activity rows.
 
 Nothing here deletes requests or activity rows, and nothing writes a
 ``user_version`` lower than the value already stored. ``user_version`` 0 is
-the unstamped Phase B file. The runner chains version 0 to 1 to 2.
+the unstamped Phase B file. The runner chains version 0 to 1 to 2 to 3.
 
 The Phase C1 ``actor`` check allowed only ``demo-system``. SQLite cannot drop
 a CHECK, so a version-1 ``request_events`` table is rebuilt inside the same
@@ -42,8 +44,9 @@ from app.models import (
     UserSession,
 )
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 _V1_VERSION = 1
+_V2_VERSION = 2
 
 
 def _sql_string_list(values: tuple[str, ...]) -> str:
@@ -120,7 +123,7 @@ def _needs_v2_backup(path: Path) -> bool:
             return False
         version = int(connection.execute("PRAGMA user_version").fetchone()[0])
         columns = {row[1] for row in connection.execute("PRAGMA table_info(requests)")}
-        if version >= SCHEMA_VERSION and "owner_user_id" in columns and "users" in tables:
+        if version >= _V2_VERSION and "owner_user_id" in columns and "users" in tables:
             return False
         return True
     finally:
@@ -177,6 +180,47 @@ def backup_pre_v2_sqlite_file(database_url: str) -> Path | None:
     return _backup_sqlite_file(path, "d1a-premigration")
 
 
+def _needs_v3_backup(path: Path) -> bool:
+    """True when an on-disk database is not yet at schema version 3."""
+    if not path.is_file() or path.stat().st_size == 0:
+        return False
+    connection = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    try:
+        tables = {
+            row[0]
+            for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+        if "requests" not in tables:
+            return False
+        version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+        if "users" not in tables:
+            return version < SCHEMA_VERSION
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(users)")}
+        if (
+            version >= SCHEMA_VERSION
+            and "student_id" in columns
+            and "student_email" in columns
+        ):
+            return False
+        return True
+    finally:
+        connection.close()
+
+
+def backup_pre_v3_sqlite_file(database_url: str) -> Path | None:
+    """Copy a database that is not yet schema version 3.
+
+    The copy is ``<stem>.d1b-premigration-<utc timestamp><suffix>``. A file
+    that is already version 3, with both identity columns, is not copied. A
+    second startup does not write another copy. The original is never deleted.
+    Existing request rows, users, sessions, and activity rows stay in place.
+    """
+    path = _sqlite_file(database_url)
+    if path is None or not _needs_v3_backup(path):
+        return None
+    return _backup_sqlite_file(path, "d1b-premigration")
+
+
 def _apply_v1(connection: Connection) -> None:
     """Add C1 columns, create activity when missing, and backfill later.
 
@@ -214,6 +258,30 @@ def _apply_v1(connection: Connection) -> None:
 def _ensure_account_tables(connection: Connection) -> None:
     User.__table__.create(connection, checkfirst=True)
     UserSession.__table__.create(connection, checkfirst=True)
+
+
+def _add_student_identity_columns(connection: Connection) -> None:
+    """Add the nullable student identity columns and their unique indexes.
+
+    ``CREATE UNIQUE INDEX`` allows many NULLs in SQLite, so accounts without
+    an identity, including every staff and student-employee row, stay valid.
+    The columns are not backfilled.
+    """
+    if "users" not in _table_names(connection):
+        return
+    columns = _column_names(connection, "users")
+    if "student_id" not in columns:
+        connection.execute(text("ALTER TABLE users ADD COLUMN student_id VARCHAR(32)"))
+    if "student_email" not in columns:
+        connection.execute(text("ALTER TABLE users ADD COLUMN student_email VARCHAR(254)"))
+    connection.execute(
+        text("CREATE UNIQUE INDEX IF NOT EXISTS uq_users_student_id ON users (student_id)")
+    )
+    connection.execute(
+        text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_users_student_email ON users (student_email)"
+        )
+    )
 
 
 def _add_owner_column(connection: Connection) -> None:
@@ -372,12 +440,13 @@ def _backfill_created_events(connection: Connection) -> None:
 
 
 def apply_schema_migrations(connection: Connection) -> None:
-    """Apply version 1 and version 2 inside the caller's transaction.
+    """Apply versions 1, 2, and 3 inside the caller's transaction.
 
     Idempotent column and table checks make a second call a no-op aside from
     the created-event backfill, which still skips requests that already have
-    a ``created`` row. ``user_version`` is raised to 2 when it was lower. It
-    is never lowered, including when it is already above 2.
+    a ``created`` row. ``user_version`` is raised toward 3 when it was lower.
+    It is never lowered, including when it is already above 3. Version 3 does
+    not write student ids or emails.
     """
     current = _user_version(connection)
     _ensure_account_tables(connection)
@@ -385,9 +454,13 @@ def apply_schema_migrations(connection: Connection) -> None:
     _add_owner_column(connection)
     _rebuild_request_events_if_needed(connection)
     _ensure_indexes(connection)
+    _add_student_identity_columns(connection)
     _backfill_created_events(connection)
     if current < _V1_VERSION:
         _set_user_version(connection, _V1_VERSION)
         current = _V1_VERSION
+    if current < _V2_VERSION:
+        _set_user_version(connection, _V2_VERSION)
+        current = _V2_VERSION
     if current < SCHEMA_VERSION:
         _set_user_version(connection, SCHEMA_VERSION)

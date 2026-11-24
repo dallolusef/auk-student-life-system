@@ -45,6 +45,13 @@ def test_seed_is_idempotent_and_prints_a_generated_password_once(capsys: pytest.
     assert all(user.staff_label is None for user in users if user.role != "staff")
     assert all(verify_password(hashes[user.username], password) for user in users)
     assert all("Demo" in user.display_name for user in users)
+    layla = next(user for user in users if user.username == "layla.student.demo")
+    omar = next(user for user in users if user.username == "omar.student.demo")
+    assert layla.student_id == "DEMO-2026-001"
+    assert layla.student_email == "layla.demo@example.com"
+    assert omar.student_id == "DEMO-2026-002"
+    assert omar.student_email == "omar.demo@example.com"
+    assert all(user.student_id is None and user.student_email is None for user in users if user.role != "student")
 
     assert main([]) == 0
     second = capsys.readouterr()
@@ -93,6 +100,68 @@ def test_seed_reset_passwords_changes_only_demo_accounts(
         assert verify_password(demo.password_hash, "second-demo-password")
         assert kept.password_hash == outsider_hash
         assert not verify_password(kept.password_hash, "second-demo-password")
+
+
+def test_seed_fills_existing_student_identity_without_changing_the_password(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main([]) == 0
+    capsys.readouterr()
+    assert database.engine is not None
+    with Session(database.engine) as session:
+        layla = session.scalar(select(User).where(User.username == "layla.student.demo"))
+        assert layla is not None
+        original_hash = layla.password_hash
+        layla.display_name = "Wrong Demo Name"
+        layla.student_id = None
+        layla.student_email = None
+        session.commit()
+
+    assert main([]) == 0
+    output = capsys.readouterr()
+    assert "Passwords were not changed." in output.out
+    assert "shown once" not in output.out
+    with Session(database.engine) as session:
+        layla = session.scalar(select(User).where(User.username == "layla.student.demo"))
+        assert layla is not None
+        assert layla.password_hash == original_hash
+        assert layla.display_name == "Layla Demo Student"
+        assert layla.student_id == "DEMO-2026-001"
+        assert layla.student_email == "layla.demo@example.com"
+
+
+def test_seed_refuses_a_student_id_owned_by_another_account(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    init_db()
+    assert database.engine is not None
+    with Session(database.engine) as session:
+        session.add(
+            User(
+                username="other.student.demo",
+                display_name="Other Demo Student",
+                role="student",
+                staff_label=None,
+                student_id="DEMO-2026-001",
+                student_email="other.demo@example.com",
+                password_hash=hash_password("other-password"),
+                is_active=True,
+                created_at=utc_now(),
+            )
+        )
+        session.commit()
+
+    assert main([]) == 1
+    error = capsys.readouterr()
+    assert "DEMO-2026-001" not in error.out
+    assert "already used by other.student.demo" in error.err
+    with Session(database.engine) as session:
+        other = session.scalar(select(User).where(User.username == "other.student.demo"))
+        layla = session.scalar(select(User).where(User.username == "layla.student.demo"))
+        assert other is not None
+        assert other.student_id == "DEMO-2026-001"
+        assert other.student_email == "other.demo@example.com"
+        assert layla is None
 
 
 def test_seed_refuses_production(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path) -> None:

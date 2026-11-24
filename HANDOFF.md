@@ -99,6 +99,12 @@ npm run dev
 - oxlint still exits 0 with the five Phase A warnings. `npm ci` reported 4 moderate vulnerabilities. The production JS chunk is still over Vite's 500 kB warning.
 - `backend/` was not modified. `main` was not updated by this branch.
 
+### D1B correction — student identity
+
+A signed-in student no longer types a name, student id, or contact. Those values are copied from the account (`display_name`, `student_id`, `student_email`). A create body that includes any of them is HTTP 422 and stores nothing. A student with either identity column null receives HTTP 409 and stores nothing. Staff intake is unchanged. Schema version 3 adds the nullable columns and unique indexes, with a `*.d1b-premigration-*.db` copy only when the file is not already version 3. Existing requests and activity rows are not rewritten. The demo seed fills Layla and Omar with fictional `example.com` identities and does not change an existing password unless `--reset-passwords` is used.
+
+On this Linux machine, after the correction: `pytest -o addopts= -q` reported `144 passed in 21.41s`. `npm test` reported `76 passed` in `6.17s`. `npm run lint` exited 0 with the same five warnings. `npm run build` exited 0; the JS chunk is 553.10 kB (gzip 174.65 kB).
+
 ### Next steps (not started)
 
 Follow-ups, reports, and any account-administration UI. Do not start those in this branch.

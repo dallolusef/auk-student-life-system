@@ -1,9 +1,9 @@
-import { screen } from "@testing-library/react"
+import { fireEvent, screen } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
-import { loginRequest } from "@/lib/auth"
 import { bindApiSession } from "@/lib/api"
+import { loginRequest } from "@/lib/auth"
 import {
   employeeSession,
   headerRecord,
@@ -510,5 +510,93 @@ describe("role portals", () => {
 
     renderApp("/requests")
     expect(await screen.findByRole("heading", { level: 1, name: "Not permitted" })).toBeInTheDocument()
+  })
+
+  it("shows a student's registered identity as read-only and omits it from create", async () => {
+    const user = userEvent.setup()
+    const fetchMock = installFetch((url, init) => {
+      if (url.includes("/api/requests") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>
+        expect(Object.keys(body).sort()).toEqual(["category", "description", "subject"])
+        expect(body).not.toHaveProperty("student_name")
+        expect(body).not.toHaveProperty("student_id")
+        expect(body).not.toHaveProperty("student_contact")
+        return jsonResponse(
+          {
+            id: 4,
+            student_name: "Layla Student Demo",
+            student_id: "DEMO-2026-001",
+            student_contact: "layla.demo@example.com",
+            category: "General Student Life Inquiries",
+            subject: "My fictional question",
+            description: "Owned by the session.",
+            status: "New",
+            created_at: createdAt,
+            updated_at: createdAt,
+          },
+          201,
+        )
+      }
+      return jsonResponse({ detail: "no" }, 404)
+    }, { session: studentSession })
+    renderApp("/requests/new")
+    const name = await screen.findByLabelText("Student name")
+    expect(name).toHaveValue("Layla Student Demo")
+    expect(name).toHaveAttribute("readonly")
+    expect(screen.getByLabelText("Student ID")).toHaveValue("DEMO-2026-001")
+    expect(screen.getByLabelText("Student ID")).toHaveAttribute("readonly")
+    expect(screen.getByLabelText("Student email")).toHaveValue("layla.demo@example.com")
+    expect(screen.getAllByText("From your signed-in account.").length).toBeGreaterThan(0)
+    await user.click(screen.getByRole("combobox", { name: "Category" }))
+    await user.click(await screen.findByRole("option", { name: "General Student Life Inquiries" }))
+    await user.type(screen.getByRole("textbox", { name: "Subject" }), "My fictional question")
+    fireEvent.change(screen.getByRole("textbox", { name: "Description" }), {
+      target: { value: "Owned by the session." },
+    })
+    await user.click(screen.getByRole("button", { name: "Submit request" }))
+    expect(await screen.findByText("Request submitted")).toBeInTheDocument()
+    expect(fetchMock.mock.calls.some((call) => String(call[0]).includes("/api/requests"))).toBe(true)
+  })
+
+  it("disables student create when the account has no registered identity", async () => {
+    installFetch(() => jsonResponse({ detail: "no" }, 404), {
+      session: { ...studentSession, student_id: null, student_email: null },
+    })
+    renderApp("/requests/new")
+    expect(await screen.findByText(/no registered student identity/)).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Submit request" })).toBeDisabled()
+  })
+
+  it("restores student identity from /api/auth/me and clears it on logout", async () => {
+    const user = userEvent.setup()
+    let releaseMe: (response: Response) => void = () => {}
+    installFetch(
+      (url, init) => {
+        if (url.includes("/api/auth/me")) {
+          return new Promise((resolve) => {
+            releaseMe = resolve
+          })
+        }
+        if (url.includes("/api/auth/logout")) {
+          expect(init?.method).toBe("POST")
+          expect(headerRecord(init)["X-CSRF-Token"]).toBe(studentSession.csrf_token)
+          return new Response(null, { status: 204 })
+        }
+        if (url.includes("/api/health")) {
+          return jsonResponse(healthBody)
+        }
+        return jsonResponse({ detail: "no" }, 404)
+      },
+      { session: "restore", delegateAuth: true },
+    )
+    renderApp("/requests/new")
+    expect(screen.getByText("Checking your session")).toBeInTheDocument()
+    releaseMe(jsonResponse(studentSession))
+    expect(await screen.findByLabelText("Student ID")).toHaveValue("DEMO-2026-001")
+    expect(screen.getByLabelText("Student email")).toHaveValue("layla.demo@example.com")
+    await user.click(screen.getByRole("button", { name: "Log out" }))
+    expect(await screen.findByRole("heading", { level: 1, name: "Sign in" })).toBeInTheDocument()
+    expect(screen.queryByText("layla.demo@example.com")).not.toBeInTheDocument()
+    expect(screen.queryByText("DEMO-2026-001")).not.toBeInTheDocument()
   })
 })

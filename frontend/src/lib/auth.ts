@@ -6,7 +6,10 @@ export type UserRole = (typeof USER_ROLES)[number]
 
 /**
  * Signed-in account from login or GET /api/auth/me.
- * `staff_label` is present only for staff. It is not added for other roles.
+ * `staff_label` is present only for staff.
+ * `student_id` and `student_email` are present only for students, and are
+ * null when that account has no registered identity. They are not added for
+ * other roles.
  */
 export type AuthUser = {
   id: number
@@ -15,6 +18,20 @@ export type AuthUser = {
   role: UserRole
   csrf_token: string
   staff_label?: string
+  student_id?: string | null
+  student_email?: string | null
+}
+
+export function studentHasIdentity(
+  user: AuthUser | null,
+): user is AuthUser & { student_id: string; student_email: string } {
+  return (
+    user?.role === "student" &&
+    typeof user.student_id === "string" &&
+    user.student_id.length > 0 &&
+    typeof user.student_email === "string" &&
+    user.student_email.length > 0
+  )
 }
 
 export const SESSION_EXPIRED_MESSAGE = "Your session has expired. Sign in again."
@@ -119,6 +136,11 @@ export function parseAuthUser(value: unknown): AuthUser | null {
   ) {
     return null
   }
+  if ("student_id" in record || "student_email" in record) {
+    if (record.role !== "student") {
+      return null
+    }
+  }
   if (record.role === "staff") {
     if (!("staff_label" in record) || typeof record.staff_label !== "string" || record.staff_label.length === 0) {
       return null
@@ -134,6 +156,26 @@ export function parseAuthUser(value: unknown): AuthUser | null {
   }
   if ("staff_label" in record) {
     return null
+  }
+  if (record.role === "student") {
+    if (!("student_id" in record) || !("student_email" in record)) {
+      return null
+    }
+    if (!(record.student_id === null || typeof record.student_id === "string")) {
+      return null
+    }
+    if (!(record.student_email === null || typeof record.student_email === "string")) {
+      return null
+    }
+    return {
+      id: record.id,
+      username: record.username,
+      display_name: record.display_name,
+      role: record.role,
+      csrf_token: record.csrf_token,
+      student_id: record.student_id,
+      student_email: record.student_email,
+    }
   }
   return {
     id: record.id,

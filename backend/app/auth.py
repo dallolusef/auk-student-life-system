@@ -60,6 +60,8 @@ class AuthContext:
     display_name: str
     role: str
     staff_label: str | None
+    student_id: str | None
+    student_email: str | None
     is_active: bool
     session_id: int
     csrf_token: str
@@ -126,6 +128,11 @@ def _public_user(auth: AuthContext, *, csrf_token: str) -> dict[str, object]:
     }
     if auth.role == "staff":
         body["staff_label"] = auth.staff_label
+    elif auth.role == "student":
+        # Present even when null so the client can tell that identity is missing.
+        # Other roles omit both keys.
+        body["student_id"] = auth.student_id
+        body["student_email"] = auth.student_email
     return body
 
 
@@ -186,6 +193,8 @@ def _context_from_row(user: User, session_row: UserSession) -> AuthContext:
         display_name=user.display_name,
         role=user.role,
         staff_label=user.staff_label,
+        student_id=user.student_id,
+        student_email=user.student_email,
         is_active=bool(user.is_active),
         session_id=session_row.id,
         csrf_token=session_row.csrf_token,
@@ -298,6 +307,8 @@ def login(
         display_name=user.display_name,
         role=user.role,
         staff_label=user.staff_label,
+        student_id=user.student_id,
+        student_email=user.student_email,
         is_active=True,
         session_id=0,
         csrf_token="",

@@ -96,7 +96,7 @@ If `AUK_DEMO_PASSWORD` is unset, the command prints one random password once and
 | --- | --- | --- | --- | --- | --- | --- |
 | Staff | Dashboard, Requests, Create Request, Reports | Unowned intake | All rows | Yes | Yes | Read and edit |
 | Student employee | Dashboard and Requests | No | All rows, without the note | Yes | No | No |
-| Student | Dashboard, My requests, Create Request | Owns the new row | Own rows only | No | No | No |
+| Student | Dashboard, My requests, Create Request | Owns the new row. Name, student ID, and email come from the account | Own rows only | No | No | No |
 
 A page the role cannot open shows **Not permitted**. HTTP 403 from the API does the same. HTTP 404 shows **Request not found**, including when a student asks for a row they do not own. A later HTTP 401 clears the session and returns to **Sign in** with **Your session has expired. Sign in again.** **Log out** calls `POST /api/auth/logout` with the CSRF header, then returns to the login page. The shell shows the display name and the role. The sidebar badge reads **Phase D1B**.
 
@@ -106,7 +106,9 @@ Use fictional request text only. Start the backend, seed the demo accounts, and 
 
 1. Staff: open **Requests**, create one fictional request, open it, assign **Hessa**, save a staff note, and change the status. Activity includes the actor line. **Log out**.
 2. Student employee: the sidebar has no **Create Request** and no **Reports**. Open a request. Assignment is available. Status and the note are not on the page. **Log out**.
-3. Student: the sidebar says **My requests**. Create one fictional request. The list does not show an assignee. The request page has status and activity, and it does not show an assignee, an actor, a note, or **Request Management**. `/reports` and a staff-only control are **Not permitted**.
+3. Student: the sidebar says **My requests**. **Create Request** shows the signed-in name, student ID, and email as read-only. Category, subject, and description are the only fields you type. The list does not show an assignee. The request page has status and activity, and it does not show an assignee, an actor, a note, or **Request Management**. `/reports` shows **Not permitted**.
+
+Demo students receive a fictional id and `example.com` email from the seed command: `layla.student.demo` is `DEMO-2026-001` / `layla.demo@example.com`, and `omar.student.demo` is `DEMO-2026-002` / `omar.demo@example.com`. A student account without those values cannot submit a request. Staff still type the student details for an unowned intake row. A student who sends a name, student id, or contact in the JSON is rejected and nothing is stored.
 
 ## Create a request
 
@@ -363,7 +365,7 @@ Create a local demo set only when you intend to sign in. From `backend/`, with t
 python -m app.seed_demo_accounts
 ```
 
-That creates six staff accounts (`hessa.demo`, `fay.demo`, `zainah.zakarneh.demo`, `anas.demo`, `mohammed.demo`, `nouriah.demo`), one student employee (`samira.employee.demo`), and two students (`layla.student.demo`, `omar.student.demo`). Display names include the word Demo. Staff labels stay the six assignment labels. If `AUK_DEMO_PASSWORD` is set, that value is used and is not printed. Otherwise one random password is printed once and marked `LOCAL-DEVELOPMENT-ONLY`. Running the command again does not change existing passwords. `--reset-passwords` replaces the password on those demo usernames only. The command refuses to run when `AUK_ENV=production` or `AUK_PRODUCTION` is true. It is not run on API startup.
+That creates six staff accounts (`hessa.demo`, `fay.demo`, `zainah.zakarneh.demo`, `anas.demo`, `mohammed.demo`, `nouriah.demo`), one student employee (`samira.employee.demo`), and two students (`layla.student.demo`, `omar.student.demo`). Display names include the word Demo. Staff labels stay the six assignment labels. If `AUK_DEMO_PASSWORD` is set, that value is used and is not printed. Otherwise one random password is printed once and marked `LOCAL-DEVELOPMENT-ONLY`. Running the command again does not change existing passwords. It does fill the fictional student id and email on `layla.student.demo` and `omar.student.demo` when those values are missing. `--reset-passwords` replaces the password on those demo usernames only. The command refuses to run when `AUK_ENV=production` or `AUK_PRODUCTION` is true. It is not run on API startup.
 
 Example, after seeding. Replace the password and the CSRF token. Do not commit either.
 

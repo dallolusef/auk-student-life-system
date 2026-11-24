@@ -38,6 +38,8 @@ export const studentSession: AuthUser = {
   display_name: "Layla Student Demo",
   role: "student",
   csrf_token: "csrf-student-token",
+  student_id: "DEMO-2026-001",
+  student_email: "layla.demo@example.com",
 }
 
 export type InstallFetchOptions = {

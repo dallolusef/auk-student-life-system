@@ -102,6 +102,13 @@ export type RequestCreatePayload = {
   description: string
 }
 
+/** A signed-in student sends only these fields. Identity comes from the account. */
+export type StudentCreatePayload = {
+  category: RequestCategory
+  subject: string
+  description: string
+}
+
 type RequestCore = RequestCreatePayload & {
   id: number
   status: RequestStatus
@@ -384,6 +391,18 @@ export function validateRequestForm(values: RequestFormValues): FieldErrors {
   }
 
   return errors
+}
+
+export function toStudentCreatePayload(values: RequestFormValues): StudentCreatePayload {
+  const category = values.category.trim()
+  if (!isRequestCategory(category)) {
+    throw new Error("Select a category.")
+  }
+  return {
+    category,
+    subject: values.subject.trim(),
+    description: values.description.trim(),
+  }
 }
 
 export function toCreatePayload(values: RequestFormValues): RequestCreatePayload {
@@ -877,15 +896,24 @@ function parseRequestList(value: unknown, role: UserRole | null): RequestListRes
   return { items, total: value.total, limit: value.limit, offset: value.offset }
 }
 
-export async function createRequest(payload: RequestCreatePayload): Promise<RoleRequest> {
-  const body: RequestCreatePayload = {
-    student_name: payload.student_name,
-    student_id: payload.student_id,
-    student_contact: payload.student_contact,
-    category: payload.category,
-    subject: payload.subject,
-    description: payload.description,
-  }
+export async function createRequest(
+  payload: RequestCreatePayload | StudentCreatePayload,
+): Promise<RoleRequest> {
+  const body: RequestCreatePayload | StudentCreatePayload =
+    "student_name" in payload
+      ? {
+          student_name: payload.student_name,
+          student_id: payload.student_id,
+          student_contact: payload.student_contact,
+          category: payload.category,
+          subject: payload.subject,
+          description: payload.description,
+        }
+      : {
+          category: payload.category,
+          subject: payload.subject,
+          description: payload.description,
+        }
 
   let response: Response
   try {
@@ -911,6 +939,24 @@ export async function createRequest(payload: RequestCreatePayload): Promise<Role
     throw new RequestSubmissionError(parsed.summary, 422, parsed.fieldErrors)
   }
 
+  if (response.status === 409) {
+    let detail = "Your account has no registered student identity. Contact Student Life."
+    try {
+      const parsed: unknown = await response.json()
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        "detail" in parsed &&
+        typeof parsed.detail === "string" &&
+        parsed.detail.trim()
+      ) {
+        detail = parsed.detail.trim()
+      }
+    } catch {
+      detail = "Your account has no registered student identity. Contact Student Life."
+    }
+    throw new RequestSubmissionError(detail, 409)
+  }
   if (response.status === 401) {
     throw new RequestSubmissionError(SESSION_EXPIRED_MESSAGE, 401)
   }

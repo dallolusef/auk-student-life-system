@@ -24,6 +24,8 @@ function stored(overrides: Partial<StoredRequest> = {}): StoredRequest {
     description: "Full fictional description that must stay off the list.",
     status: "New",
     assigned_to: null,
+    assignee_display_name: null,
+    owner_user_id: null,
     clarification_note: null,
     created_at: "2026-11-09T10:12:01.313455Z",
     updated_at: "2026-11-09T11:15:00.000000Z",

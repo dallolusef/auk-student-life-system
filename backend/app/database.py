@@ -71,9 +71,10 @@ def init_db(url: str | None = None) -> Engine:
 
     Importing the models registers them on ``Base`` before ``create_all``.
     ``create_all`` adds a missing table and does not drop rows or rewrite
-    ``requests``. The migration then applies version 1 and version 2 when
+    ``requests``.     The migration then applies versions 1, 2, and 3 when
     needed, backfills creation events, and raises ``PRAGMA user_version``
-    without ever lowering it.
+    without ever lowering it. Version 3 adds nullable account identity
+    columns and does not fill them.
 
     Phase B1 set ``user_version`` back to 0 on every call. That write is
     gone. This function does not create user accounts.
@@ -83,11 +84,13 @@ def init_db(url: str | None = None) -> Engine:
         apply_schema_migrations,
         backup_legacy_sqlite_file,
         backup_pre_v2_sqlite_file,
+        backup_pre_v3_sqlite_file,
     )
 
     database_url = url or get_database_url()
     backup_legacy_sqlite_file(database_url)
     backup_pre_v2_sqlite_file(database_url)
+    backup_pre_v3_sqlite_file(database_url)
     bound = init_engine(database_url)
     Base.metadata.create_all(bind=bound)
     with bound.begin() as connection:

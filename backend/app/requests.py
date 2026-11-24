@@ -10,8 +10,9 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.exceptions import RequestValidationError
+from pydantic import BaseModel, ValidationError
 from sqlalchemy import Select, func, or_, select
 from sqlalchemy.orm import Session
 
@@ -30,6 +31,7 @@ from app.models import (
 from app.schemas import (
     RequestAssignmentUpdate,
     RequestCreate,
+    RequestCreateStudent,
     RequestEventReadStaff,
     RequestEventReadStudent,
     RequestEventReadStudentEmployee,
@@ -54,6 +56,50 @@ _STUDENT_ACTIVITY = {
 
 def _forbidden() -> HTTPException:
     return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=FORBIDDEN_DETAIL)
+
+
+MISSING_STUDENT_IDENTITY_DETAIL = (
+    "Your account has no registered student identity. Contact Student Life."
+)
+
+
+def _missing_identity() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail=MISSING_STUDENT_IDENTITY_DETAIL,
+    )
+
+
+async def _read_json_object(request: Request) -> dict[str, object]:
+    try:
+        raw = await request.json()
+    except Exception as exc:
+        raise RequestValidationError(
+            [
+                {
+                    "type": "json_invalid",
+                    "loc": ("body",),
+                    "msg": "Input should be a JSON object.",
+                    "input": None,
+                }
+            ]
+        ) from exc
+    if not isinstance(raw, dict):
+        raise RequestValidationError(
+            [
+                {
+                    "type": "model_attributes_type",
+                    "loc": ("body",),
+                    "msg": "Input should be an object.",
+                    "input": raw,
+                }
+            ]
+        )
+    return raw
+
+
+def _validation_error(exc: ValidationError) -> RequestValidationError:
+    return RequestValidationError(exc.errors())
 
 
 def _not_found() -> HTTPException:
@@ -105,32 +151,60 @@ def _present_event(row: RequestEvent, role: str) -> dict[str, object] | None:
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
-def create_request(
-    payload: RequestCreate,
+async def create_request(
+    request: Request,
     auth: AuthContext = Depends(require_mutation),
     db: Session = Depends(get_db),
 ) -> dict[str, object]:
     """Create a request. The owner comes from the session, never the body.
 
-    A student owns the new row. Staff may create an unowned intake row, which
-    keeps the Phase B2 flow of recording a request before a student account
-    exists. A student employee cannot create.
+    A student owns the new row. The name, student id, and contact are copied
+    from that account. A student body that includes any of those fields is
+    rejected and nothing is stored. A student account with no registered
+    identity cannot create. Staff may still create an unowned intake row and
+    type the student details. A student employee cannot create.
     """
+    if auth.role == "student_employee":
+        raise _forbidden()
+    raw = await _read_json_object(request)
     if auth.role == "student":
-        owner_user_id: int | None = auth.user_id
+        try:
+            student_payload = RequestCreateStudent.model_validate(raw)
+        except ValidationError as exc:
+            raise _validation_error(exc) from exc
+        account = db.get(User, auth.user_id)
+        if (
+            account is None
+            or account.student_id is None
+            or account.student_email is None
+            or not account.display_name.strip()
+        ):
+            raise _missing_identity()
+        record = StudentRequest(
+            student_name=account.display_name,
+            student_id=account.student_id,
+            student_contact=account.student_email,
+            category=student_payload.category.value,
+            subject=student_payload.subject,
+            description=student_payload.description,
+            owner_user_id=auth.user_id,
+        )
     elif auth.role == "staff":
-        owner_user_id = None
+        try:
+            payload = RequestCreate.model_validate(raw)
+        except ValidationError as exc:
+            raise _validation_error(exc) from exc
+        record = StudentRequest(
+            student_name=payload.student_name,
+            student_id=payload.student_id,
+            student_contact=payload.student_contact,
+            category=payload.category.value,
+            subject=payload.subject,
+            description=payload.description,
+            owner_user_id=None,
+        )
     else:
         raise _forbidden()
-    record = StudentRequest(
-        student_name=payload.student_name,
-        student_id=payload.student_id,
-        student_contact=payload.student_contact,
-        category=payload.category.value,
-        subject=payload.subject,
-        description=payload.description,
-        owner_user_id=owner_user_id,
-    )
     db.add(record)
     db.flush()
     _record_event(

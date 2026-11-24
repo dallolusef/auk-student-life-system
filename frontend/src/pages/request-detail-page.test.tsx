@@ -24,6 +24,8 @@ function stored(overrides: Partial<StoredRequest> = {}): StoredRequest {
     description: "Line one stays.\n\nLine two stays.",
     status: "New",
     assigned_to: null,
+    assignee_display_name: null,
+    owner_user_id: null,
     clarification_note: null,
     created_at: createdAt,
     updated_at: updatedAt,
@@ -196,7 +198,9 @@ describe("Request management", () => {
       "Staff note",
     )
     expect(screen.getByText("10 / 2000")).toBeInTheDocument()
-    expect(screen.getByText(/Not access-controlled in this demo/)).toBeInTheDocument()
+    expect(
+      screen.getByText(/Students and student employees do not receive this note/),
+    ).toBeInTheDocument()
   })
 
   it("assigns a New request and shows In Progress from the response", async () => {
@@ -364,6 +368,8 @@ describe("Request management", () => {
         previous_value: null,
         new_value: "New",
         actor: "demo-system",
+        actor_type: "system",
+        actor_user_id: null,
         created_at: createdAt,
       },
       {
@@ -373,6 +379,8 @@ describe("Request management", () => {
         previous_value: null,
         new_value: "Hessa",
         actor: "demo-system",
+        actor_type: "system",
+        actor_user_id: null,
         created_at: "2026-11-09T10:20:00.000000Z",
       },
       {
@@ -382,6 +390,8 @@ describe("Request management", () => {
         previous_value: "Hessa",
         new_value: "Nouriah",
         actor: "demo-system",
+        actor_type: "system",
+        actor_user_id: null,
         created_at: "2026-11-09T10:30:00.000000Z",
       },
       {
@@ -391,6 +401,8 @@ describe("Request management", () => {
         previous_value: "Fay",
         new_value: null,
         actor: "demo-system",
+        actor_type: "system",
+        actor_user_id: null,
         created_at: "2026-11-09T10:40:00.000000Z",
       },
       {
@@ -400,6 +412,8 @@ describe("Request management", () => {
         previous_value: "New",
         new_value: "In Progress",
         actor: "demo-system",
+        actor_type: "system",
+        actor_user_id: null,
         created_at: "2026-11-09T10:50:00.000000Z",
       },
     ]

@@ -1,6 +1,6 @@
 # Technical decisions (Milestone 0)
 
-Phase A decisions follow. Later phases are at the end of this file. Where they differ, Phase C1 is the current behavior.
+Phase A decisions follow. Later phases are at the end of this file. Where they differ, Phase D1A is the current API behavior and Phase D1B is the current frontend behavior.
 
 ## Stack
 
@@ -289,4 +289,34 @@ No `UPDATE` or `DELETE` trigger was added. The API has no update or delete route
 
 ### What this phase does not do
 
-No login rate limit, no lockout, no password-reset flow, no account-management API, and no second factor. Session fixation protection is the rotation described above, not a revocation of every device. OpenAPI docs are unauthenticated. The frontend from Phase C2 will keep receiving 401 on request routes until it learns the cookie and the CSRF header. Demo passwords exist only when someone runs the seed command, and only for local development.
+No login rate limit, no lockout, no password-reset flow, no account-management API, and no second factor. Session fixation protection is the rotation described above, not a revocation of every device. OpenAPI docs are unauthenticated. Demo passwords exist only when someone runs the seed command, and only for local development. Phase D1B teaches the frontend the cookie and the CSRF header. See below.
+
+## Phase D1B — frontend session and role portals
+
+### Where the session lives
+
+`AuthProvider` is the only owner of the signed-in account. On load it calls `GET /api/auth/me`. Until that finishes, the tree is the checking screen, so a protected page cannot flash. A 401 from that first call means signed out. A network failure shows a retry screen. Login posts the username and the password as typed (the username is trimmed, the password is not) and does not send `X-CSRF-Token`. The response's `csrf_token` is copied into React state.
+
+`bindApiSession` copies that token and the role into module memory so `apiFetch` can see them without a prop on every call. The copy happens during render, before a child effect can fire. Logout and a session-expired 401 clear both places. Nothing in this path calls `localStorage` or `sessionStorage`. The session cookie remains HttpOnly and is sent with `credentials: "include"`, which also covers a non-empty `VITE_API_BASE_URL`.
+
+### HTTP 401
+
+`apiFetch` calls the unauthorized handler only for an authenticated request whose session epoch still matches. Login, logout, health, and the initial `/me` call are anonymous, so a rejected password is not described as an expired session. The handler bumps the epoch, drops the account, and navigates to `/login` with **Your session has expired. Sign in again.** A return path is kept when it is an in-app path the role may open. A request that was already in flight under the old epoch does not clear the new session.
+
+### Role-aware routing
+
+The same pages serve every role. The shell builds the sidebar from the role: students see **My requests** and **Create Request**; student employees see **Requests** and not create or reports; staff see the full set, including the Reports placeholder. `/requests/new` allows staff and students. `/reports` allows staff. Anyone else sees **Not permitted** inside the shell. After login, the app returns to the path that sent the user to `/login` when `canAccessPath` allows it, and otherwise to `/`.
+
+HTTP 403 from a list or a detail call uses the same not-permitted state. HTTP 404 stays **Request not found**. The client does not guess that a 404 means "someone else's request."
+
+### Types
+
+`RoleRequest` is a union of the three response models. `parseRoleRequest` and `parseActivityEvent` take the signed-in role, require that role's keys, and build a new object from those keys only. A student payload that includes `assigned_to`, or a student-employee payload that includes `clarification_note`, is rejected instead of stripped or filled with null. `parseAuthUser` includes `staff_label` only when the role is staff and the key is present. The screens branch on those type guards, so a student page cannot render an assignee control from a field the parser did not copy.
+
+### Student identity (D1B correction)
+
+A student must not type the person the request is about. `users.student_id` and `users.student_email` are nullable. Only `role = student` may store them, and both are set together or both stay null. Staff and student employees keep both null. Unique indexes allow many nulls. SQLite cannot add the role check without rebuilding `users`, so that rule is enforced in `apply_account_identity` on insert and update. Version 3 adds the columns and indexes and does not fill them. A pre-migration copy is `*.d1b-premigration-*.db` only when the file is not already version 3.
+
+`POST /api/requests` for a student accepts `category`, `subject`, and `description`. `student_name`, `student_id`, and `student_contact` are extra fields and are HTTP 422, and no row is written. The stored name is `display_name`, the stored id is `student_id`, and the stored contact is the normalized `student_email`. `owner_user_id` is the session user. If either identity column is null, the response is HTTP 409 `Your account has no registered student identity. Contact Student Life.` Staff creation is still the six-field unowned intake. Login and `GET /api/auth/me` include `student_id` and `student_email` for students, including null when they are unset, and omit both keys for every other role.
+
+The demo seed sets Layla to `DEMO-2026-001` / `layla.demo@example.com` and Omar to `DEMO-2026-002` / `omar.demo@example.com`. Running it again fills those values on existing demo students and does not change a password hash unless `--reset-passwords` is passed. A uniqueness clash stops the command and does not overwrite the other account. Historical request rows, including one created under the old form with another name, are not rewritten.

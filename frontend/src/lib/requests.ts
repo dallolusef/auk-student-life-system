@@ -1,4 +1,5 @@
-import { apiBaseUrl } from "@/lib/api"
+import { apiFetch, currentViewerRole } from "@/lib/api"
+import { SESSION_EXPIRED_MESSAGE, type UserRole } from "@/lib/auth"
 
 export const REQUEST_CATEGORIES = [
   "Clubs & Organizations",
@@ -101,24 +102,74 @@ export type RequestCreatePayload = {
   description: string
 }
 
-export type StoredRequest = RequestCreatePayload & {
+/** A signed-in student sends only these fields. Identity comes from the account. */
+export type StudentCreatePayload = {
+  category: RequestCategory
+  subject: string
+  description: string
+}
+
+type RequestCore = RequestCreatePayload & {
   id: number
   status: RequestStatus
-  assigned_to: RequestAssignee | null
-  clarification_note: string | null
   created_at: string
   updated_at: string
 }
 
-export type ActivityEvent = {
+type OperationalRequestFields = {
+  assigned_to: RequestAssignee | null
+  assignee_display_name: string | null
+  owner_user_id: number | null
+}
+
+/** A student's own request. Assignee fields and the staff note are not part of this shape. */
+export type StudentRequestRecord = RequestCore
+
+/** Queue row for a student employee. `clarification_note` is not a field. */
+export type StudentEmployeeRequestRecord = RequestCore & OperationalRequestFields
+
+/** Full staff record, including the internal note. */
+export type StaffRequestRecord = StudentEmployeeRequestRecord & {
+  clarification_note: string | null
+}
+
+export type RoleRequest =
+  | StaffRequestRecord
+  | StudentEmployeeRequestRecord
+  | StudentRequestRecord
+
+/** Staff request shape used by the management screen. */
+export type StoredRequest = StaffRequestRecord
+
+type ActivityCore = {
   id: number
   request_id: number
-  event_type: ActivityEventType
   previous_value: string | null
   new_value: string | null
-  actor: string
   created_at: string
 }
+
+/** Created and status events. Actor identity is not part of this shape. */
+export type StudentActivityEvent = ActivityCore & {
+  event_type: "created" | "status_changed"
+}
+
+/** Activity a student employee may see, including the actor username and not the account id. */
+export type StudentEmployeeActivityEvent = ActivityCore & {
+  event_type: ActivityEventType
+  actor: string
+  actor_type: "system" | "user"
+}
+
+/** Full activity row, including the acting account id when there is one. */
+export type StaffActivityEvent = StudentEmployeeActivityEvent & {
+  actor_user_id: number | null
+}
+
+export type ActivityEvent =
+  | StaffActivityEvent
+  | StudentEmployeeActivityEvent
+  | StudentActivityEvent
 
 export type ActivityResponse = {
   items: ActivityEvent[]
@@ -143,10 +194,20 @@ export type RequestListQuery = {
 }
 
 export type RequestListResponse = {
-  items: StoredRequest[]
+  items: RoleRequest[]
   total: number
   limit: number
   offset: number
+}
+
+export function isStaffRequest(value: RoleRequest): value is StaffRequestRecord {
+  return "clarification_note" in value
+}
+
+export function hasAssignment(
+  value: RoleRequest,
+): value is StaffRequestRecord | StudentEmployeeRequestRecord {
+  return "assigned_to" in value
 }
 
 const FIELD_SET = new Set<string>(REQUEST_FIELDS)
@@ -227,6 +288,14 @@ export function activityActorLabel(actor: string): string | null {
     return "Recorded by demo system"
   }
   return null
+}
+
+/** Label for an activity row. Student events have no actor, so this returns null. */
+export function activityRecordedBy(event: ActivityEvent): string | null {
+  if (!("actor" in event)) {
+    return null
+  }
+  return activityActorLabel(event.actor) ?? `Recorded by ${event.actor}`
 }
 
 const MANAGEMENT_FALLBACK: Record<ManagementField, string> = {
@@ -322,6 +391,18 @@ export function validateRequestForm(values: RequestFormValues): FieldErrors {
   }
 
   return errors
+}
+
+export function toStudentCreatePayload(values: RequestFormValues): StudentCreatePayload {
+  const category = values.category.trim()
+  if (!isRequestCategory(category)) {
+    throw new Error("Select a category.")
+  }
+  return {
+    category,
+    subject: values.subject.trim(),
+    description: values.description.trim(),
+  }
 }
 
 export function toCreatePayload(values: RequestFormValues): RequestCreatePayload {
@@ -510,92 +591,333 @@ export function fieldErrorsFromDetail(detail: unknown): {
   }
 }
 
-function isStoredRequest(value: unknown): value is StoredRequest {
-  if (!value || typeof value !== "object") {
-    return false
-  }
-  const record = value as Record<string, unknown>
-  return (
-    typeof record.id === "number" &&
-    Number.isInteger(record.id) &&
-    typeof record.status === "string" &&
-    isRequestStatus(record.status) &&
-    typeof record.student_name === "string" &&
-    typeof record.student_id === "string" &&
-    typeof record.student_contact === "string" &&
-    typeof record.category === "string" &&
-    typeof record.subject === "string" &&
-    typeof record.description === "string" &&
-    "assigned_to" in record &&
-    isNullableAssignee(record.assigned_to) &&
-    "clarification_note" in record &&
-    (record.clarification_note === null || typeof record.clarification_note === "string") &&
-    typeof record.created_at === "string" &&
-    typeof record.updated_at === "string"
-  )
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
 function isNullableAssignee(value: unknown): value is RequestAssignee | null {
   return value === null || (typeof value === "string" && isRequestAssignee(value))
 }
 
-function isActivityEvent(value: unknown): value is ActivityEvent {
-  if (!value || typeof value !== "object") {
-    return false
-  }
-  const record = value as Record<string, unknown>
-  return (
-    typeof record.id === "number" &&
-    Number.isInteger(record.id) &&
-    typeof record.request_id === "number" &&
-    Number.isInteger(record.request_id) &&
-    typeof record.event_type === "string" &&
-    isActivityEventType(record.event_type) &&
-    "previous_value" in record &&
-    (record.previous_value === null || typeof record.previous_value === "string") &&
-    "new_value" in record &&
-    (record.new_value === null || typeof record.new_value === "string") &&
-    typeof record.actor === "string" &&
-    typeof record.created_at === "string"
-  )
+function isNullableString(value: unknown): value is string | null {
+  return value === null || typeof value === "string"
 }
 
-function isActivityResponse(value: unknown): value is ActivityResponse {
-  if (!value || typeof value !== "object") {
-    return false
+function isNullableInteger(value: unknown): value is number | null {
+  return value === null || (typeof value === "number" && Number.isInteger(value))
+}
+
+function viewerRole(): UserRole | null {
+  const role = currentViewerRole()
+  if (role === "staff" || role === "student_employee" || role === "student") {
+    return role
   }
-  const record = value as Record<string, unknown>
-  return (
-    Array.isArray(record.items) &&
-    record.items.every(isActivityEvent) &&
-    typeof record.total === "number" &&
-    Number.isInteger(record.total) &&
-    record.total >= 0
-  )
+  return null
+}
+
+const REQUEST_CORE_KEYS = [
+  "id",
+  "student_name",
+  "student_id",
+  "student_contact",
+  "category",
+  "subject",
+  "description",
+  "status",
+  "created_at",
+  "updated_at",
+] as const
+
+const OPERATIONAL_KEYS = ["assigned_to", "assignee_display_name", "owner_user_id"] as const
+
+const STUDENT_REQUEST_KEYS = new Set<string>(REQUEST_CORE_KEYS)
+const EMPLOYEE_REQUEST_KEYS = new Set<string>([...REQUEST_CORE_KEYS, ...OPERATIONAL_KEYS])
+const STAFF_REQUEST_KEYS = new Set<string>([...EMPLOYEE_REQUEST_KEYS, "clarification_note"])
+
+function hasOnlyKeys(record: Record<string, unknown>, allowed: Set<string>): boolean {
+  return Object.keys(record).every((key) => allowed.has(key))
+}
+
+function requestCoreFrom(record: Record<string, unknown>): RequestCore | null {
+  if (typeof record.id !== "number" || !Number.isInteger(record.id) || record.id < 1) {
+    return null
+  }
+  if (
+    typeof record.student_name !== "string" ||
+    typeof record.student_id !== "string" ||
+    typeof record.student_contact !== "string" ||
+    typeof record.subject !== "string" ||
+    typeof record.description !== "string" ||
+    typeof record.category !== "string" ||
+    !isRequestCategory(record.category) ||
+    typeof record.status !== "string" ||
+    !isRequestStatus(record.status) ||
+    typeof record.created_at !== "string" ||
+    typeof record.updated_at !== "string"
+  ) {
+    return null
+  }
+  return {
+    id: record.id,
+    student_name: record.student_name,
+    student_id: record.student_id,
+    student_contact: record.student_contact,
+    category: record.category,
+    subject: record.subject,
+    description: record.description,
+    status: record.status,
+    created_at: record.created_at,
+    updated_at: record.updated_at,
+  }
+}
+
+function operationalFrom(record: Record<string, unknown>): OperationalRequestFields | null {
+  if (!("assigned_to" in record) || !isNullableAssignee(record.assigned_to)) {
+    return null
+  }
+  if (!("assignee_display_name" in record) || !isNullableString(record.assignee_display_name)) {
+    return null
+  }
+  if (!("owner_user_id" in record) || !isNullableInteger(record.owner_user_id)) {
+    return null
+  }
+  return {
+    assigned_to: record.assigned_to,
+    assignee_display_name: record.assignee_display_name,
+    owner_user_id: record.owner_user_id,
+  }
+}
+
+function inferRequestRole(record: Record<string, unknown>): UserRole {
+  if ("clarification_note" in record) {
+    return "staff"
+  }
+  if (
+    "assigned_to" in record ||
+    "assignee_display_name" in record ||
+    "owner_user_id" in record
+  ) {
+    return "student_employee"
+  }
+  return "student"
+}
+
+/**
+ * Accept the JSON shape for `role` and copy only the fields that shape includes.
+ * A missing staff or employee field is a rejection. It is not filled in.
+ */
+export function parseRoleRequest(value: unknown, role?: UserRole | null): RoleRequest | null {
+  if (!isRecord(value)) {
+    return null
+  }
+  const resolved = role ?? inferRequestRole(value)
+  const core = requestCoreFrom(value)
+  if (!core) {
+    return null
+  }
+  if (resolved === "student") {
+    if (!hasOnlyKeys(value, STUDENT_REQUEST_KEYS)) {
+      return null
+    }
+    return core
+  }
+  const operational = operationalFrom(value)
+  if (!operational) {
+    return null
+  }
+  if (resolved === "student_employee") {
+    if (!hasOnlyKeys(value, EMPLOYEE_REQUEST_KEYS)) {
+      return null
+    }
+    return { ...core, ...operational }
+  }
+  if (!("clarification_note" in value) || !isNullableString(value.clarification_note)) {
+    return null
+  }
+  if (!hasOnlyKeys(value, STAFF_REQUEST_KEYS)) {
+    return null
+  }
+  return { ...core, ...operational, clarification_note: value.clarification_note }
+}
+
+const ACTIVITY_CORE_KEYS = [
+  "id",
+  "request_id",
+  "event_type",
+  "previous_value",
+  "new_value",
+  "created_at",
+] as const
+
+const EMPLOYEE_ACTIVITY_KEYS = new Set<string>([...ACTIVITY_CORE_KEYS, "actor", "actor_type"])
+const STAFF_ACTIVITY_KEYS = new Set<string>([...EMPLOYEE_ACTIVITY_KEYS, "actor_user_id"])
+const STUDENT_ACTIVITY_KEYS = new Set<string>(ACTIVITY_CORE_KEYS)
+
+function activityCoreFrom(
+  record: Record<string, unknown>,
+): (ActivityCore & { event_type: ActivityEventType }) | null {
+  if (typeof record.id !== "number" || !Number.isInteger(record.id)) {
+    return null
+  }
+  if (typeof record.request_id !== "number" || !Number.isInteger(record.request_id)) {
+    return null
+  }
+  if (typeof record.event_type !== "string" || !isActivityEventType(record.event_type)) {
+    return null
+  }
+  if (!("previous_value" in record) || !isNullableString(record.previous_value)) {
+    return null
+  }
+  if (!("new_value" in record) || !isNullableString(record.new_value)) {
+    return null
+  }
+  if (typeof record.created_at !== "string") {
+    return null
+  }
+  return {
+    id: record.id,
+    request_id: record.request_id,
+    event_type: record.event_type,
+    previous_value: record.previous_value,
+    new_value: record.new_value,
+    created_at: record.created_at,
+  }
+}
+
+function inferActivityRole(record: Record<string, unknown>): UserRole {
+  if ("actor_user_id" in record) {
+    return "staff"
+  }
+  if ("actor" in record || "actor_type" in record) {
+    return "student_employee"
+  }
+  return "student"
+}
+
+/** Accept one activity row for `role` without adding actor fields the payload omitted. */
+export function parseActivityEvent(value: unknown, role?: UserRole | null): ActivityEvent | null {
+  if (!isRecord(value)) {
+    return null
+  }
+  const resolved = role ?? inferActivityRole(value)
+  const core = activityCoreFrom(value)
+  if (!core) {
+    return null
+  }
+  if (resolved === "student") {
+    if (core.event_type !== "created" && core.event_type !== "status_changed") {
+      return null
+    }
+    if (!hasOnlyKeys(value, STUDENT_ACTIVITY_KEYS)) {
+      return null
+    }
+    return {
+      id: core.id,
+      request_id: core.request_id,
+      event_type: core.event_type,
+      previous_value: core.previous_value,
+      new_value: core.new_value,
+      created_at: core.created_at,
+    }
+  }
+  if (typeof value.actor !== "string" || value.actor.length === 0) {
+    return null
+  }
+  if (value.actor_type !== "system" && value.actor_type !== "user") {
+    return null
+  }
+  if (resolved === "student_employee") {
+    if (!hasOnlyKeys(value, EMPLOYEE_ACTIVITY_KEYS)) {
+      return null
+    }
+    return {
+      ...core,
+      actor: value.actor,
+      actor_type: value.actor_type,
+    }
+  }
+  if (!("actor_user_id" in value) || !isNullableInteger(value.actor_user_id)) {
+    return null
+  }
+  if (!hasOnlyKeys(value, STAFF_ACTIVITY_KEYS)) {
+    return null
+  }
+  return {
+    ...core,
+    actor: value.actor,
+    actor_type: value.actor_type,
+    actor_user_id: value.actor_user_id,
+  }
+}
+
+function parseActivityResponse(value: unknown, role: UserRole | null): ActivityResponse | null {
+  if (!isRecord(value) || !Array.isArray(value.items)) {
+    return null
+  }
+  if (typeof value.total !== "number" || !Number.isInteger(value.total) || value.total < 0) {
+    return null
+  }
+  const items: ActivityEvent[] = []
+  for (const item of value.items) {
+    const event = parseActivityEvent(item, role)
+    if (!event) {
+      return null
+    }
+    items.push(event)
+  }
+  if (items.length !== value.total) {
+    return null
+  }
+  return { items, total: value.total }
+}
+
+function parseRequestList(value: unknown, role: UserRole | null): RequestListResponse | null {
+  if (!isRecord(value) || !Array.isArray(value.items)) {
+    return null
+  }
+  if (
+    typeof value.total !== "number" ||
+    !Number.isInteger(value.total) ||
+    typeof value.limit !== "number" ||
+    !Number.isInteger(value.limit) ||
+    typeof value.offset !== "number" ||
+    !Number.isInteger(value.offset)
+  ) {
+    return null
+  }
+  const items: RoleRequest[] = []
+  for (const item of value.items) {
+    const request = parseRoleRequest(item, role)
+    if (!request) {
+      return null
+    }
+    items.push(request)
+  }
+  return { items, total: value.total, limit: value.limit, offset: value.offset }
 }
 
 export async function createRequest(
-  payload: RequestCreatePayload,
-): Promise<StoredRequest> {
-  const body: RequestCreatePayload = {
-    student_name: payload.student_name,
-    student_id: payload.student_id,
-    student_contact: payload.student_contact,
-    category: payload.category,
-    subject: payload.subject,
-    description: payload.description,
-  }
+  payload: RequestCreatePayload | StudentCreatePayload,
+): Promise<RoleRequest> {
+  const body: RequestCreatePayload | StudentCreatePayload =
+    "student_name" in payload
+      ? {
+          student_name: payload.student_name,
+          student_id: payload.student_id,
+          student_contact: payload.student_contact,
+          category: payload.category,
+          subject: payload.subject,
+          description: payload.description,
+        }
+      : {
+          category: payload.category,
+          subject: payload.subject,
+          description: payload.description,
+        }
 
   let response: Response
   try {
-    response = await fetch(`${apiBaseUrl()}/api/requests`, {
-      method: "POST",
-      headers: {
-        Accept: "application/json",
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(body),
-    })
+    response = await apiFetch("/api/requests", { method: "POST", json: body })
   } catch {
     throw new RequestSubmissionError(
       "The request could not be sent. Check that the API is running, then try again. Your entries are still in the form.",
@@ -617,6 +939,33 @@ export async function createRequest(
     throw new RequestSubmissionError(parsed.summary, 422, parsed.fieldErrors)
   }
 
+  if (response.status === 409) {
+    let detail = "Your account has no registered student identity. Contact Student Life."
+    try {
+      const parsed: unknown = await response.json()
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        "detail" in parsed &&
+        typeof parsed.detail === "string" &&
+        parsed.detail.trim()
+      ) {
+        detail = parsed.detail.trim()
+      }
+    } catch {
+      detail = "Your account has no registered student identity. Contact Student Life."
+    }
+    throw new RequestSubmissionError(detail, 409)
+  }
+  if (response.status === 401) {
+    throw new RequestSubmissionError(SESSION_EXPIRED_MESSAGE, 401)
+  }
+  if (response.status === 403) {
+    throw new RequestSubmissionError(
+      "You are not permitted to create a request. Your entries are still in the form.",
+      403,
+    )
+  }
   if (!response.ok) {
     throw new RequestSubmissionError(
       `The server could not save this request (HTTP ${response.status}). Your entries are still in the form.`,
@@ -633,30 +982,14 @@ export async function createRequest(
       response.status,
     )
   }
-  if (!isStoredRequest(parsed)) {
+  const request = parseRoleRequest(parsed, viewerRole())
+  if (!request) {
     throw new RequestSubmissionError(
       "The server response was missing the request id. Your entries are still in the form.",
       response.status,
     )
   }
-  return parsed
-}
-
-function isRequestListResponse(value: unknown): value is RequestListResponse {
-  if (!value || typeof value !== "object") {
-    return false
-  }
-  const record = value as Record<string, unknown>
-  return (
-    Array.isArray(record.items) &&
-    record.items.every(isStoredRequest) &&
-    typeof record.total === "number" &&
-    Number.isInteger(record.total) &&
-    typeof record.limit === "number" &&
-    Number.isInteger(record.limit) &&
-    typeof record.offset === "number" &&
-    Number.isInteger(record.offset)
-  )
+  return request
 }
 
 async function readJson(response: Response): Promise<unknown> {
@@ -691,14 +1024,10 @@ export async function listRequests(
   let response: Response
   try {
     const queryString = params.toString()
-    response = await fetch(
-      `${apiBaseUrl()}/api/requests${queryString ? `?${queryString}` : ""}`,
-      {
-        method: "GET",
-        headers: { Accept: "application/json" },
-        signal,
-      },
-    )
+    response = await apiFetch(`/api/requests${queryString ? `?${queryString}` : ""}`, {
+      method: "GET",
+      signal,
+    })
   } catch (error) {
     if (isAbortError(error)) {
       throw error
@@ -709,6 +1038,12 @@ export async function listRequests(
     )
   }
 
+  if (response.status === 401) {
+    throw new RequestApiError(SESSION_EXPIRED_MESSAGE, 401)
+  }
+  if (response.status === 403) {
+    throw new RequestApiError("You are not permitted to view these requests.", 403)
+  }
   if (!response.ok) {
     throw new RequestApiError(
       `The request list could not be loaded (HTTP ${response.status}).`,
@@ -716,8 +1051,8 @@ export async function listRequests(
     )
   }
 
-  const parsed = await readJson(response)
-  if (!isRequestListResponse(parsed)) {
+  const parsed = parseRequestList(await readJson(response), viewerRole())
+  if (!parsed) {
     throw new RequestApiError(
       "The request list response could not be read.",
       response.status,
@@ -726,21 +1061,14 @@ export async function listRequests(
   return parsed
 }
 
-export async function getRequest(
-  id: number,
-  signal?: AbortSignal,
-): Promise<StoredRequest> {
+export async function getRequest(id: number, signal?: AbortSignal): Promise<RoleRequest> {
   if (!Number.isInteger(id) || id < 1) {
     throw new RequestApiError("Request not found", 404)
   }
 
   let response: Response
   try {
-    response = await fetch(`${apiBaseUrl()}/api/requests/${id}`, {
-      method: "GET",
-      headers: { Accept: "application/json" },
-      signal,
-    })
+    response = await apiFetch(`/api/requests/${id}`, { method: "GET", signal })
   } catch (error) {
     if (isAbortError(error)) {
       throw error
@@ -754,6 +1082,12 @@ export async function getRequest(
   if (response.status === 404) {
     throw new RequestApiError("Request not found", 404)
   }
+  if (response.status === 401) {
+    throw new RequestApiError(SESSION_EXPIRED_MESSAGE, 401)
+  }
+  if (response.status === 403) {
+    throw new RequestApiError("You are not permitted to view this request.", 403)
+  }
   if (!response.ok) {
     throw new RequestApiError(
       `This request could not be loaded (HTTP ${response.status}).`,
@@ -761,8 +1095,8 @@ export async function getRequest(
     )
   }
 
-  const parsed = await readJson(response)
-  if (!isStoredRequest(parsed)) {
+  const parsed = parseRoleRequest(await readJson(response), viewerRole())
+  if (!parsed) {
     throw new RequestApiError("The request response could not be read.", response.status)
   }
   return parsed
@@ -780,21 +1114,14 @@ async function patchRequest(
   action: "assignment" | "note" | "status",
   body: Record<string, unknown>,
   field: ManagementField,
-): Promise<StoredRequest> {
+): Promise<RoleRequest> {
   if (!Number.isInteger(id) || id < 1) {
     throw new RequestApiError("Request not found", 404)
   }
 
   let response: Response
   try {
-    response = await fetch(`${apiBaseUrl()}/api/requests/${id}/${action}`, {
-      method: "PATCH",
-      headers: {
-        Accept: "application/json",
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(body),
-    })
+    response = await apiFetch(`/api/requests/${id}/${action}`, { method: "PATCH", json: body })
   } catch {
     throw new RequestApiError(
       "The change could not be sent. Check that the API is running, then try again.",
@@ -804,6 +1131,12 @@ async function patchRequest(
 
   if (response.status === 404) {
     throw new RequestApiError("Request not found", 404)
+  }
+  if (response.status === 401) {
+    throw new RequestApiError(SESSION_EXPIRED_MESSAGE, 401)
+  }
+  if (response.status === 403) {
+    throw new RequestApiError("You are not permitted to make this change.", 403)
   }
   if (response.status === 422) {
     const detail = managementErrorMessage(detailFromBody(await readJson(response)), field)
@@ -816,8 +1149,8 @@ async function patchRequest(
     )
   }
 
-  const parsed = await readJson(response)
-  if (!isStoredRequest(parsed)) {
+  const parsed = parseRoleRequest(await readJson(response), viewerRole())
+  if (!parsed) {
     throw new RequestApiError("The server response could not be read.", response.status)
   }
   return parsed
@@ -826,18 +1159,18 @@ async function patchRequest(
 export async function updateAssignment(
   id: number,
   assignedTo: RequestAssignee | null,
-): Promise<StoredRequest> {
+): Promise<RoleRequest> {
   return patchRequest(id, "assignment", { assigned_to: assignedTo }, "assigned_to")
 }
 
-export async function updateStatus(id: number, status: RequestStatus): Promise<StoredRequest> {
+export async function updateStatus(id: number, status: RequestStatus): Promise<RoleRequest> {
   return patchRequest(id, "status", { status }, "status")
 }
 
 export async function updateNote(
   id: number,
   clarificationNote: string | null,
-): Promise<StoredRequest> {
+): Promise<RoleRequest> {
   if (clarificationNote != null && noteExceedsLimit(clarificationNote)) {
     throw new RequestApiError(
       "Internal clarification note must be 2000 characters or fewer.",
@@ -862,11 +1195,7 @@ export async function getActivity(
 
   let response: Response
   try {
-    response = await fetch(`${apiBaseUrl()}/api/requests/${id}/activity`, {
-      method: "GET",
-      headers: { Accept: "application/json" },
-      signal,
-    })
+    response = await apiFetch(`/api/requests/${id}/activity`, { method: "GET", signal })
   } catch (error) {
     if (isAbortError(error)) {
       throw error
@@ -880,6 +1209,12 @@ export async function getActivity(
   if (response.status === 404) {
     throw new RequestApiError("Request not found", 404)
   }
+  if (response.status === 401) {
+    throw new RequestApiError(SESSION_EXPIRED_MESSAGE, 401)
+  }
+  if (response.status === 403) {
+    throw new RequestApiError("You are not permitted to view this activity.", 403)
+  }
   if (!response.ok) {
     throw new RequestApiError(
       `Activity could not be loaded (HTTP ${response.status}).`,
@@ -887,8 +1222,8 @@ export async function getActivity(
     )
   }
 
-  const parsed = await readJson(response)
-  if (!isActivityResponse(parsed)) {
+  const parsed = parseActivityResponse(await readJson(response), viewerRole())
+  if (!parsed) {
     throw new RequestApiError("The activity response could not be read.", response.status)
   }
   return parsed

@@ -10,6 +10,8 @@ import {
   UserRoundIcon,
 } from "lucide-react"
 
+import { useAuth } from "@/components/auth-state"
+import { studentHasIdentity } from "@/lib/auth"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import {
@@ -46,11 +48,12 @@ import {
   RequestSubmissionError,
   createRequest,
   toCreatePayload,
+  toStudentCreatePayload,
   validateRequestForm,
   type FieldErrors,
   type RequestField,
   type RequestFormValues,
-  type StoredRequest,
+  type RoleRequest,
 } from "@/lib/requests"
 
 const CATEGORY_ITEMS = REQUEST_CATEGORIES.map((category) => ({
@@ -68,11 +71,16 @@ const TEXT_FIELDS = [
 type TextFieldName = (typeof TEXT_FIELDS)[number]
 
 export function CreateRequestPage() {
+  const { user } = useAuth()
+  const role = user?.role
+  const identityLocked = role === "student"
+  const registeredIdentity = studentHasIdentity(user) ? user : null
+  const missingIdentity = identityLocked && registeredIdentity === null
   const [values, setValues] = useState<RequestFormValues>(EMPTY_REQUEST_FORM)
   const [errors, setErrors] = useState<FieldErrors>({})
   const [formError, setFormError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
-  const [result, setResult] = useState<StoredRequest | null>(null)
+  const [result, setResult] = useState<RoleRequest | null>(null)
   const submitLock = useRef(false)
   const successRef = useRef<HTMLDivElement>(null)
   const locked = submitting || result !== null
@@ -118,7 +126,14 @@ export function CreateRequestPage() {
       return
     }
 
-    const nextErrors = validateRequestForm(values)
+    if (missingIdentity) {
+      setFormError("Your account has no registered student identity. Contact Student Life.")
+      return
+    }
+
+    const nextErrors = identityLocked
+      ? validateRequestDetails(values)
+      : validateRequestForm(values)
     setErrors(nextErrors)
     const firstInvalid = (Object.keys(nextErrors) as RequestField[])[0]
     if (firstInvalid) {
@@ -131,9 +146,14 @@ export function CreateRequestPage() {
     setSubmitting(true)
     setFormError(null)
     try {
-      const created = await createRequest(toCreatePayload(values))
+      const created = await createRequest(
+        identityLocked ? toStudentCreatePayload(values) : toCreatePayload(values),
+      )
       setResult(created)
     } catch (error: unknown) {
+      if (error instanceof RequestSubmissionError && error.status === 401) {
+        return
+      }
       if (error instanceof RequestSubmissionError) {
         setErrors(error.fieldErrors)
         setFormError(error.message)
@@ -159,9 +179,9 @@ export function CreateRequestPage() {
           Create Request
         </h1>
         <p className="max-w-2xl text-sm text-muted-foreground">
-          Record one fictional student inquiry. The request is saved with
-          status New. This page does not assign it or change that status.
-          Open Requests to see what has been saved.
+          {role === "student"
+            ? "Submit one fictional inquiry. The server attaches it to your account and saves it as New. This page does not assign it."
+            : "Record one fictional student inquiry as unowned intake. The request is saved with status New. This page does not assign it. Open Requests to see what has been saved."}
         </p>
       </div>
 
@@ -223,38 +243,68 @@ export function CreateRequestPage() {
                 </h2>
               </CardTitle>
               <CardDescription>
-                Fictional identity and a contact string. Student ID is stored
-                as text, including leading zeros.
+                {identityLocked
+                  ? "These values come from your signed-in account and cannot be edited here."
+                  : "Fictional identity and a contact string. Student ID is stored as text, including leading zeros."}
               </CardDescription>
             </CardHeader>
             <CardContent>
-              <FieldGroup>
-                <TextControl
-                  field="student_name"
-                  value={values.student_name}
-                  error={errors.student_name}
-                  disabled={locked}
-                  autoComplete="name"
-                  onChange={(value) => updateField("student_name", value)}
-                />
-                <TextControl
-                  field="student_id"
-                  value={values.student_id}
-                  error={errors.student_id}
-                  disabled={locked}
-                  autoComplete="off"
-                  spellCheck={false}
-                  onChange={(value) => updateField("student_id", value)}
-                />
-                <TextControl
-                  field="student_contact"
-                  value={values.student_contact}
-                  error={errors.student_contact}
-                  disabled={locked}
-                  autoComplete="off"
-                  onChange={(value) => updateField("student_contact", value)}
-                />
-              </FieldGroup>
+              {identityLocked ? (
+                <FieldGroup>
+                  {missingIdentity ? (
+                    <Alert variant="destructive">
+                      <CircleAlertIcon />
+                      <AlertTitle>Identity unavailable</AlertTitle>
+                      <AlertDescription>
+                        Your account has no registered student identity. Contact Student Life.
+                      </AlertDescription>
+                    </Alert>
+                  ) : null}
+                  <ReadOnlyIdentity
+                    id="request-student-name"
+                    label="Student name"
+                    value={user?.display_name ?? ""}
+                  />
+                  <ReadOnlyIdentity
+                    id="request-student-id"
+                    label="Student ID"
+                    value={registeredIdentity?.student_id ?? ""}
+                  />
+                  <ReadOnlyIdentity
+                    id="request-student-email"
+                    label="Student email"
+                    value={registeredIdentity?.student_email ?? ""}
+                  />
+                </FieldGroup>
+              ) : (
+                <FieldGroup>
+                  <TextControl
+                    field="student_name"
+                    value={values.student_name}
+                    error={errors.student_name}
+                    disabled={locked}
+                    autoComplete="name"
+                    onChange={(value) => updateField("student_name", value)}
+                  />
+                  <TextControl
+                    field="student_id"
+                    value={values.student_id}
+                    error={errors.student_id}
+                    disabled={locked}
+                    autoComplete="off"
+                    spellCheck={false}
+                    onChange={(value) => updateField("student_id", value)}
+                  />
+                  <TextControl
+                    field="student_contact"
+                    value={values.student_contact}
+                    error={errors.student_contact}
+                    disabled={locked}
+                    autoComplete="off"
+                    onChange={(value) => updateField("student_contact", value)}
+                  />
+                </FieldGroup>
+              )}
             </CardContent>
           </Card>
 
@@ -307,7 +357,7 @@ export function CreateRequestPage() {
               </CardDescription>
             </CardHeader>
             <CardFooter className="justify-end">
-              <Button type="submit" disabled={locked}>
+              <Button type="submit" disabled={locked || missingIdentity}>
                 {submitting ? (
                   <Spinner data-icon="inline-start" aria-hidden="true" />
                 ) : (
@@ -348,13 +398,37 @@ export function CreateRequestPage() {
           >
             <p className="text-sm text-muted-foreground">
               This prototype stores submissions in the local database for the
-              demo. Do not enter real student information. There is no
-              sign-in in this phase, and nothing here is a university record.
+              demo. Do not enter real student information. Nothing here is a
+              university record. The server decides who owns the new row.
             </p>
           </SideCard>
         </aside>
       </div>
     </section>
+  )
+}
+
+function validateRequestDetails(values: RequestFormValues): FieldErrors {
+  const errors = validateRequestForm({
+    ...values,
+    student_name: "Registered Student",
+    student_id: "DEMO-2026-001",
+    student_contact: "registered.student@example.com",
+  })
+  delete errors.student_name
+  delete errors.student_id
+  delete errors.student_contact
+  return errors
+}
+
+function ReadOnlyIdentity({ id, label, value }: { id: string; label: string; value: string }) {
+  const hintId = `${id}-hint`
+  return (
+    <Field>
+      <FieldLabel htmlFor={id}>{label}</FieldLabel>
+      <Input id={id} name={id} value={value} readOnly aria-readonly="true" aria-describedby={hintId} />
+      <FieldDescription id={hintId}>From your signed-in account.</FieldDescription>
+    </Field>
   )
 }
 

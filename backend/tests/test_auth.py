@@ -60,6 +60,8 @@ def _add_user(
     role: str,
     display_name: str,
     staff_label: str | None = None,
+    student_id: str | None = None,
+    student_email: str | None = None,
     is_active: bool = True,
     password: str = PASSWORD,
 ) -> int:
@@ -70,6 +72,8 @@ def _add_user(
             display_name=display_name,
             role=role,
             staff_label=staff_label,
+            student_id=student_id,
+            student_email=student_email,
             password_hash=hash_password(password),
             is_active=is_active,
             created_at=utc_now(),
@@ -425,7 +429,13 @@ def test_me_returns_csrf_and_staff_label_only_for_staff() -> None:
             display_name="Hessa Demo",
             staff_label="Hessa",
         )
-        _add_user(username="layla.student.demo", role="student", display_name="Layla Demo Student")
+        _add_user(
+            username="layla.student.demo",
+            role="student",
+            display_name="Layla Demo Student",
+            student_id="DEMO-2026-001",
+            student_email="layla.demo@example.com",
+        )
         client = await _open_client()
         try:
             staff = await _caller(client, "hessa.demo", "staff")
@@ -440,9 +450,21 @@ def test_me_returns_csrf_and_staff_label_only_for_staff() -> None:
     staff_body, student_body = _run(_scenario)
     assert staff_body["role"] == "staff"
     assert staff_body["staff_label"] == "Hessa"
-    assert set(student_body) == {"id", "username", "display_name", "role", "csrf_token"}
+    assert "student_id" not in staff_body
+    assert "student_email" not in staff_body
+    assert set(student_body) == {
+        "id",
+        "username",
+        "display_name",
+        "role",
+        "csrf_token",
+        "student_id",
+        "student_email",
+    }
     assert "staff_label" not in student_body
     assert student_body["role"] == "student"
+    assert student_body["student_id"] == "DEMO-2026-001"
+    assert student_body["student_email"] == "layla.demo@example.com"
 
 
 def test_csrf_missing_wrong_and_valid_and_untrusted_origin() -> None:
@@ -582,7 +604,13 @@ def test_role_matrix_ownership_and_hidden_note() -> None:
             role="student_employee",
             display_name="Samira Demo (Student Employee)",
         )
-        _add_user(username="layla.student.demo", role="student", display_name="Layla Demo Student")
+        _add_user(
+            username="layla.student.demo",
+            role="student",
+            display_name="Layla Demo Student",
+            student_id="DEMO-2026-001",
+            student_email="layla.demo@example.com",
+        )
         _add_user(username="omar.student.demo", role="student", display_name="Omar Demo Student")
         client = await _open_client()
         try:
@@ -597,13 +625,17 @@ def test_role_matrix_ownership_and_hidden_note() -> None:
                 json={**REQUEST_BODY, "owner_user_id": 1, "actor": "demo-system"},
             )
             assert rejected_owner.status_code == 422
-            owned = await layla.request(
-                "POST",
-                "/api/requests",
-                json={**REQUEST_BODY, "subject": "Layla fictional request"},
-            )
+            student_body = {
+                "category": REQUEST_BODY["category"],
+                "subject": "Layla fictional request",
+                "description": REQUEST_BODY["description"],
+            }
+            owned = await layla.request("POST", "/api/requests", json=student_body)
             assert owned.status_code == 201
             owned_body = owned.json()
+            assert owned_body["student_name"] == "Layla Demo Student"
+            assert owned_body["student_id"] == "DEMO-2026-001"
+            assert owned_body["student_contact"] == "layla.demo@example.com"
             assert "clarification_note" not in owned_body
             assert "assigned_to" not in owned_body
             assert "owner_user_id" not in owned_body

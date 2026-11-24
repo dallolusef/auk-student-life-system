@@ -35,6 +35,28 @@ class HealthResponse(BaseModel):
     )
 
 
+class RequestCreateStudent(BaseModel):
+    """Fields a signed-in student may send.
+
+    Name, student id, and contact come from the account. Any of those keys,
+    or any other extra key, is rejected. The server copies the registered
+    identity onto the new row and sets the owner from the session.
+    """
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    category: RequestCategory
+    subject: str = Field(min_length=1, max_length=SUBJECT_MAX_LENGTH)
+    description: str = Field(min_length=1, max_length=DESCRIPTION_MAX_LENGTH)
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def strip_category(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+
 class RequestCreate(BaseModel):
     """Fields a client may send when creating a request.
 

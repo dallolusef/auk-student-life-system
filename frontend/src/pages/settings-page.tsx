@@ -20,8 +20,8 @@ export function SettingsPage() {
         <CardHeader>
           <CardTitle>Local configuration</CardTitle>
           <CardDescription>
-            Non-secret defaults for this prototype. Authentication, roles, and
-            saved preferences are deferred.
+            Non-secret defaults for this prototype. The session cookie is
+            HttpOnly. The CSRF token stays in memory for this tab.
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -38,7 +38,10 @@ export function SettingsPage() {
             </div>
             <div className="flex flex-col gap-1">
               <dt className="text-muted-foreground">Credentials</dt>
-              <dd>None. This phase does not configure accounts or secrets.</dd>
+              <dd>
+                Session cookie only. Passwords and tokens are not stored in
+                browser storage.
+              </dd>
             </div>
           </dl>
         </CardContent>

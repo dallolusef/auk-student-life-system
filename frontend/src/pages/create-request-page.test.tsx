@@ -20,6 +20,8 @@ const storedRequest = {
   description: "First line.\n\nSecond line.",
   status: "New",
   assigned_to: null,
+  assignee_display_name: null,
+  owner_user_id: null,
   clarification_note: null,
   created_at: "2026-11-09T10:12:01.313455Z",
   updated_at: "2026-11-09T10:12:01.313455Z",

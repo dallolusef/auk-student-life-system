@@ -2,6 +2,8 @@ import { useEffect, useState } from "react"
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom"
 import { InboxIcon, SearchIcon } from "lucide-react"
 
+import { useAuth } from "@/components/auth-state"
+import { NotPermitted } from "@/components/not-permitted"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button, buttonVariants } from "@/components/ui/button"
@@ -40,6 +42,7 @@ import {
   SEARCH_MAX_LENGTH,
   formatAssignee,
   formatRequestDate,
+  hasAssignment,
   isAbortError,
   isRequestCategory,
   isRequestStatus,
@@ -47,8 +50,9 @@ import {
   parseRequestListParams,
   type RequestListParams,
   type RequestListResponse,
-  type StoredRequest,
+  type RoleRequest,
 } from "@/lib/requests"
+import { canCreateRequest, canSeeAssignee } from "@/lib/auth"
 import { cn } from "@/lib/utils"
 
 const ALL = "all"
@@ -66,9 +70,14 @@ const STATUS_ITEMS = [
 type ListView =
   | { status: "loading" }
   | { status: "ready"; data: RequestListResponse }
+  | { status: "forbidden" }
   | { status: "error"; message: string }
 
 export function RequestsListPage() {
+  const { user } = useAuth()
+  const role = user?.role ?? "staff"
+  const showAssignee = canSeeAssignee(role)
+  const showCreate = canCreateRequest(role)
   const [searchParams, setSearchParams] = useSearchParams()
   const location = useLocation()
   const navigate = useNavigate()
@@ -108,6 +117,13 @@ export function RequestsListPage() {
       })
       .catch((error: unknown) => {
         if (!active || isAbortError(error)) {
+          return
+        }
+        if (error instanceof RequestApiError && error.status === 401) {
+          return
+        }
+        if (error instanceof RequestApiError && error.status === 403) {
+          setLoaded({ key: requestKey, view: { status: "forbidden" } })
           return
         }
         const message =
@@ -158,11 +174,15 @@ export function RequestsListPage() {
   return (
     <section className="mx-auto flex w-full max-w-6xl flex-col gap-6">
       <div className="flex flex-col gap-1">
-        <h1 className="font-heading text-2xl font-medium tracking-tight">Requests</h1>
+        <h1 className="font-heading text-2xl font-medium tracking-tight">
+          {role === "student" ? "My requests" : "Requests"}
+        </h1>
         <p className="max-w-2xl text-sm text-muted-foreground">
-          Fictional requests stored on this machine, newest first. Open a row
-          for the full record, including contact and description. Assign a
-          request, change its status, or edit the internal note on that page.
+          {role === "student"
+            ? "Requests the server has attached to your account, newest first. Open a row for its status and the activity you are allowed to see."
+            : role === "student_employee"
+              ? "The request queue, newest first. Open a row to assign it. Status changes and the staff note are not available here."
+              : "Fictional requests stored on this machine, newest first. Open a row for the full record, including contact and description. Assign a request, change its status, or edit the staff note on that page."}
         </p>
       </div>
 
@@ -229,6 +249,10 @@ export function RequestsListPage() {
         </div>
       ) : null}
 
+      {view.status === "forbidden" ? (
+        <NotPermitted description="Your account cannot view this request list." />
+      ) : null}
+
       {view.status === "error" ? (
         <Alert variant="destructive">
           <AlertTitle>Could not load requests</AlertTitle>
@@ -254,11 +278,13 @@ export function RequestsListPage() {
               There are no fictional requests in this local database.
             </EmptyDescription>
           </EmptyHeader>
-          <EmptyContent>
-            <Link to="/requests/new" className={cn(buttonVariants())}>
-              Create Request
-            </Link>
-          </EmptyContent>
+          {showCreate ? (
+            <EmptyContent>
+              <Link to="/requests/new" className={cn(buttonVariants())}>
+                Create Request
+              </Link>
+            </EmptyContent>
+          ) : null}
         </Empty>
       ) : null}
 
@@ -294,7 +320,7 @@ export function RequestsListPage() {
                       <TableHead>Student name</TableHead>
                       <TableHead>Category</TableHead>
                       <TableHead>Status</TableHead>
-                      <TableHead>Assigned To</TableHead>
+                      {showAssignee ? <TableHead>Assigned To</TableHead> : null}
                       <TableHead>Created</TableHead>
                     </TableRow>
                   </TableHeader>
@@ -326,9 +352,11 @@ export function RequestsListPage() {
                         <TableCell>
                           <Badge variant="outline">{item.status}</Badge>
                         </TableCell>
-                        <TableCell className="whitespace-normal">
-                          {formatAssignee(item.assigned_to)}
-                        </TableCell>
+                        {showAssignee ? (
+                          <TableCell className="whitespace-normal">
+                            {hasAssignment(item) ? formatAssignee(item.assigned_to) : "Unassigned"}
+                          </TableCell>
+                        ) : null}
                         <TableCell>
                           <time dateTime={item.created_at}>{formatRequestDate(item.created_at)}</time>
                         </TableCell>
@@ -341,7 +369,12 @@ export function RequestsListPage() {
           </div>
           <div className="flex flex-col gap-3 md:hidden">
             {view.data.items.map((item) => (
-              <RequestCard key={item.id} item={item} listSearch={location.search} />
+              <RequestCard
+                key={item.id}
+                item={item}
+                listSearch={location.search}
+                showAssignee={showAssignee}
+              />
             ))}
           </div>
         </>
@@ -444,7 +477,15 @@ function FilterSelect({
   )
 }
 
-function RequestCard({ item, listSearch }: { item: StoredRequest; listSearch: string }) {
+function RequestCard({
+  item,
+  listSearch,
+  showAssignee,
+}: {
+  item: RoleRequest
+  listSearch: string
+  showAssignee: boolean
+}) {
   return (
     <Link
       to={`/requests/${item.id}`}
@@ -475,10 +516,12 @@ function RequestCard({ item, listSearch }: { item: StoredRequest; listSearch: st
           <dt className="text-muted-foreground">Category</dt>
           <dd>{item.category}</dd>
         </div>
-        <div className="flex flex-col gap-1">
-          <dt className="text-muted-foreground">Assigned To</dt>
-          <dd>{formatAssignee(item.assigned_to)}</dd>
-        </div>
+        {showAssignee ? (
+          <div className="flex flex-col gap-1">
+            <dt className="text-muted-foreground">Assigned To</dt>
+            <dd>{hasAssignment(item) ? formatAssignee(item.assigned_to) : "Unassigned"}</dd>
+          </div>
+        ) : null}
       </dl>
     </Link>
   )

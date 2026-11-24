@@ -10,6 +10,7 @@ login.
 from __future__ import annotations
 
 import enum
+import re
 from datetime import datetime, timezone
 
 from sqlalchemy import Boolean, CheckConstraint, ForeignKey, Integer, String, UniqueConstraint, event
@@ -262,6 +263,8 @@ class User(Base):
             "length(password_hash) > 0",
             name="ck_users_password_hash_nonempty",
         ),
+        UniqueConstraint("student_id", name="uq_users_student_id"),
+        UniqueConstraint("student_email", name="uq_users_student_email"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -276,6 +279,63 @@ class User(Base):
         nullable=True,
         default=None,
     )
+    # Registered identity for role=student only. Null until an account is given one.
+    # Staff and student employees stay null. Requests are not used to fill these in.
+    student_id: Mapped[str | None] = mapped_column(
+        String(STUDENT_ID_MAX_LENGTH),
+        nullable=True,
+        default=None,
+    )
+    student_email: Mapped[str | None] = mapped_column(
+        String(STUDENT_CONTACT_MAX_LENGTH),
+        nullable=True,
+        default=None,
+    )
+
+
+_STUDENT_ID_RE = re.compile(r"^[A-Za-z0-9-]{1,32}$")
+_STUDENT_EMAIL_RE = re.compile(r"^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$")
+
+
+def normalize_student_id(value: str) -> str:
+    """Trim a student id. Letters, digits, and hyphens only, 1–32 characters."""
+    trimmed = value.strip()
+    if _STUDENT_ID_RE.fullmatch(trimmed) is None:
+        raise ValueError("student_id must be 1–32 letters, digits, or hyphens.")
+    return trimmed
+
+
+def normalize_student_email(value: str) -> str:
+    """Trim and lowercase an email address."""
+    normalized = value.strip().lower()
+    if _STUDENT_EMAIL_RE.fullmatch(normalized) is None:
+        raise ValueError("student_email must be an email address.")
+    return normalized
+
+
+def apply_account_identity(user: User) -> None:
+    """Normalize identity fields and enforce the role rule.
+
+    A student may have both fields null (no registered identity yet) or both
+    set. One without the other is rejected. Every other role must keep both
+    null. This does not invent a value.
+    """
+    if user.student_id is not None:
+        user.student_id = normalize_student_id(user.student_id)
+    if user.student_email is not None:
+        user.student_email = normalize_student_email(user.student_email)
+    if user.role != UserRole.STUDENT.value:
+        if user.student_id is not None or user.student_email is not None:
+            raise ValueError("Only a student account may have a student id or email.")
+        return
+    if (user.student_id is None) != (user.student_email is None):
+        raise ValueError("A student identity needs both a student id and an email.")
+
+
+@event.listens_for(User, "before_insert")
+@event.listens_for(User, "before_update")
+def _enforce_account_identity(_mapper: object, _connection: object, target: User) -> None:
+    apply_account_identity(target)
 
 
 class UserSession(Base):

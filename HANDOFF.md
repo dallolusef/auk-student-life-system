@@ -1,6 +1,73 @@
 # Handoff — Milestone 0
 
-Phase D1B is the latest slice: frontend sign-in and role portals on the merged Phase D1A API. `backend/` was not modified. Phase D1A, Phase C2, Phase C1, Phase B3, Phase B2, Phase B1, and Phase A evidence are kept below. Verification for every phase was done on **Linux**, not macOS.
+Phase D1C.1 is the latest slice: backend follow-up management. `frontend/` source was not modified. Phase D1B, Phase D1A, Phase C2, Phase C1, Phase B3, Phase B2, Phase B1, and Phase A evidence are kept below. Verification for every phase was done on **Linux**, not macOS.
+
+## Phase D1C.1 — backend follow-up management
+
+Date: 4 December 2026. Branch: `feature/d1c-follow-up-management`, created from `bff7b75f495289ba1054d913267f8c87cfa49c3e` (`main`, merge of PR #8). Verification environment: **Linux** only (kernel 6.12.113+, x86_64, Python 3.12.3, Node.js v22.23.5, npm 10.9.9). Not run on macOS.
+
+Phase D1C.1 adds `follow_ups`, schema version 4, and the follow-up routes. It does not modify `frontend/` source. It does not open a pull request and it does not change `main`.
+
+### What is done
+
+- `FollowUp` stores `Pending`, `Completed`, and `Cancelled`. Overdue, due today, and upcoming are computed from the due date and today's `Asia/Kuwait` calendar date. A pending follow-up due today is not overdue. Upcoming is pending and due from today through seven days ahead, including today.
+- Staff can list, create, edit, complete, and cancel. A student employee sees and completes only follow-ups assigned to that account. Students receive HTTP 403. A student employee who asks for someone else's follow-up receives HTTP 404.
+- Only an active staff or student-employee account can be assigned. Completion requires a note and records the account and the time. Completed and cancelled rows are not reopened. A conditional update (`WHERE status = 'Pending'`) returns HTTP 409 when the row is no longer pending, and that call does not write an event. The parent request status is unchanged.
+- Activity types are `followup_created`, `followup_edited`, `followup_completed`, and `followup_cancelled`, each with `followup_id`. Event values are statuses or changed field names. Description text and completion notes are not copied into events. Staff see every follow-up event. Student employees see them only for follow-ups currently assigned to them. Students see none.
+- Schema version 4. `_V3_VERSION` stays 3. A pre-version-4 file is copied to `*.d1c-premigration-*.db` only when it is actually migrated. `request_events` is rebuilt in the migration transaction so the event-type check can grow and `followup_id` can be added. Event ids, timestamps, actors, and values are preserved. `user_version` is never lowered.
+
+### Verification evidence
+
+Commands were run from this Linux machine.
+
+`cd backend && .venv/bin/python -m pytest -o addopts= -q`
+
+```text
+155 passed in 28.43s
+```
+
+That is the previous 144 tests plus the follow-up API tests and the version-3-to-4 migration tests. Existing assertions on request activity keys, note privacy, filters, and schema version were kept. `SCHEMA_VERSION` is now 4, so tests that compare `PRAGMA user_version` to that constant expect 4.
+
+`cd frontend && npm ci && npm test`
+
+`npm ci` installed from the existing lockfile. Frontend source was not changed.
+
+```text
+Test Files  6 passed (6)
+     Tests  76 passed (76)
+  Duration  8.69s
+```
+
+### How to test this on macOS
+
+These steps were not run on a Mac.
+
+1. Install Python 3.12 with Homebrew, as in `README.md`, and put it on `PATH`.
+2. From the repository root:
+
+```bash
+cd backend
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+python -m pytest -o addopts= -q
+```
+
+3. The suite uses temporary SQLite files. Do not point it at `backend/data/auk_student_life.db`.
+4. Optional frontend regression, still without changing frontend source: `cd frontend && npm ci && npm test`.
+
+### Known limitations
+
+- Verified on Linux only. The macOS steps above were not executed here.
+- The frontend activity parser accepts only `created`, `assignment_changed`, and `status_changed`, and it rejects extra keys. A request that has follow-up events will fail that parser until a later frontend phase. Requests with no follow-up events still return the previous activity shape (`followup_id` is omitted when it is null).
+- Reports, meetings, and account administration are not in this phase.
+- Assignee eligibility is enforced by the API. SQLite does not check `users.is_active` from `follow_ups`.
+- There is still no login rate limit.
+
+### Next steps (not started)
+
+Follow-up screens, reports, and any account-administration UI. Do not start those in this branch.
 
 ## Phase D1B — frontend authentication and role-based portals
 

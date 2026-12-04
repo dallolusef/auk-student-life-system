@@ -20,6 +20,8 @@ from app.auth import FORBIDDEN_DETAIL, AuthContext, require_mutation, get_auth_c
 from app.database import get_db
 from app.models import (
     ACTOR_TYPE_USER,
+    FOLLOWUP_EVENT_TYPES,
+    FollowUp,
     RequestCategory,
     RequestEvent,
     RequestEventType,
@@ -138,16 +140,36 @@ def _present_request(
     raise _forbidden()
 
 
-def _present_event(row: RequestEvent, role: str) -> dict[str, object] | None:
+def _present_event(
+    row: RequestEvent,
+    role: str,
+    *,
+    visible_followup_ids: set[int] | None = None,
+) -> dict[str, object] | None:
+    """Serialize one event for ``role``.
+
+    Students never receive follow-up events. Student employees receive a
+    follow-up event only when that follow-up is currently assigned to them.
+    ``followup_id`` is omitted when it is null so request events keep their
+    existing keys. Description and completion-note text are not event values.
+    """
     if role == "student":
         if row.event_type not in _STUDENT_ACTIVITY:
             return None
         return _dump(RequestEventReadStudent.model_validate(row))
+    if role == "student_employee" and row.event_type in FOLLOWUP_EVENT_TYPES:
+        allowed = visible_followup_ids or set()
+        if row.followup_id is None or row.followup_id not in allowed:
+            return None
     if role == "student_employee":
-        return _dump(RequestEventReadStudentEmployee.model_validate(row))
-    if role == "staff":
-        return _dump(RequestEventReadStaff.model_validate(row))
-    raise _forbidden()
+        payload = _dump(RequestEventReadStudentEmployee.model_validate(row))
+    elif role == "staff":
+        payload = _dump(RequestEventReadStaff.model_validate(row))
+    else:
+        raise _forbidden()
+    if payload.get("followup_id") is None:
+        payload.pop("followup_id", None)
+    return payload
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
@@ -532,16 +554,39 @@ def list_activity(
 ) -> dict[str, object]:
     """Return permitted events for the request, oldest first.
 
-    Staff see every event, including ``actor_user_id``. Student employees see
-    every event type without that id. Students see ``created`` and
-    ``status_changed`` for their own requests, without actor fields. There is
-    no update or delete route. The list is not paged.
+    Staff see every event, including ``actor_user_id`` and, on follow-up
+    events, ``followup_id``. Student employees see request events, and
+    follow-up events only for follow-ups currently assigned to them. Students
+    see ``created`` and ``status_changed`` for their own requests, without
+    actor fields and without follow-up events. There is no update or delete
+    route. The list is not paged.
     """
     record = _require_request(db, request_id, auth)
+    visible_followup_ids: set[int] | None = None
+    if auth.role == "student_employee":
+        visible_followup_ids = set(
+            db.scalars(
+                select(FollowUp.id).where(
+                    FollowUp.request_id == record.id,
+                    FollowUp.assigned_user_id == auth.user_id,
+                )
+            ).all()
+        )
     rows = db.scalars(
         select(RequestEvent)
         .where(RequestEvent.request_id == record.id)
         .order_by(RequestEvent.created_at.asc(), RequestEvent.id.asc())
     ).all()
-    items = [item for row in rows if (item := _present_event(row, auth.role)) is not None]
+    items = [
+        item
+        for row in rows
+        if (
+            item := _present_event(
+                row,
+                auth.role,
+                visible_followup_ids=visible_followup_ids,
+            )
+        )
+        is not None
+    ]
     return {"items": items, "total": len(items)}

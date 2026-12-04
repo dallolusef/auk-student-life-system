@@ -2,7 +2,7 @@
 
 University demo prototype (target April 2027) for recording unresolved student inquiries, assigning responsibility, tracking progress and follow-ups, and supporting management reporting.
 
-**Milestone 0.** Phase A is the local React shell, `GET /api/health`, and SQLite initialization. Phase B1 adds the `requests` table and the request API on that same SQLite file. Phase B2 adds the Create Request page. Phase B3 adds the request list, search, filters, and a request page. Phase C1 adds assignment, one clarification note, status changes, and an activity history on the API. Phase C2 calls those routes from the request page and shows the assignee on the list. Phase D1A adds backend accounts, server-side sessions, and role checks. Phase D1B is the signed-in frontend: a login page, a session restored from `GET /api/auth/me`, and staff, student-employee, and student portals. The app does not record follow-ups or reports. All labels and sample records are fictional. There is no real university data and no deployment.
+**Milestone 0.** Phase A is the local React shell, `GET /api/health`, and SQLite initialization. Phase B1 adds the `requests` table and the request API on that same SQLite file. Phase B2 adds the Create Request page. Phase B3 adds the request list, search, filters, and a request page. Phase C1 adds assignment, one clarification note, status changes, and an activity history on the API. Phase C2 calls those routes from the request page and shows the assignee on the list. Phase D1A adds backend accounts, server-side sessions, and role checks. Phase D1B is the signed-in frontend: a login page, a session restored from `GET /api/auth/me`, and staff, student-employee, and student portals. Phase D1C.1 records follow-ups in the API. The frontend does not show them yet. Reports are not in this phase. All labels and sample records are fictional. There is no real university data and no deployment.
 
 Verification for this phase was done on **Linux** (Ubuntu, Python 3.12.3, Node.js v22.23.4, npm 10.9.9). The commands below are the macOS Apple Silicon startup path. They were not run on a Mac.
 
@@ -192,7 +192,7 @@ npm run build
 
 ## Request API (Phase B1)
 
-The process listens on `http://127.0.0.1:8000`. Phase D1A requires a session for every `/api/requests` route. Sample records must be fictional. Interactive docs are at `http://127.0.0.1:8000/docs` and are not behind a session.
+The process listens on `http://127.0.0.1:8000`. Phase D1A requires a session for every `/api/requests` route, and Phase D1C.1 requires one for every `/api/follow-ups` route. Sample records must be fictional. Interactive docs are at `http://127.0.0.1:8000/docs` and are not behind a session.
 
 `POST /api/requests` creates one request and returns HTTP 201 with the stored JSON object. `status` is always `"New"`. The server sets `id`, `created_at`, and `updated_at`. Clients must not send those fields, or `status`. Any extra field is HTTP 422.
 
@@ -347,13 +347,13 @@ On the Linux check, assigning `Hessa` to a new unassigned request returned `"sta
 
 ## Authentication (Phase D1A)
 
-Accounts have one of three roles: `staff`, `student_employee`, or `student`. The API checks the role on the server. `GET /api/health` and `POST /api/auth/login` are public. Everything under `/api/requests`, plus logout and `/api/auth/me`, requires a session. A missing or rejected session is HTTP 401 with `{"detail":"Not authenticated."}`. A role that may not perform the action is HTTP 403 with `{"detail":"Forbidden."}`. A student who asks for another person's request, or for a historical row with no owner, gets HTTP 404 `{"detail":"Request not found"}`, the same body as a missing id.
+Accounts have one of three roles: `staff`, `student_employee`, or `student`. The API checks the role on the server. `GET /api/health` and `POST /api/auth/login` are public. Everything under `/api/requests` and `/api/follow-ups`, plus logout and `/api/auth/me`, requires a session. A missing or rejected session is HTTP 401 with `{"detail":"Not authenticated."}`. A role that may not perform the action is HTTP 403 with `{"detail":"Forbidden."}`. A student who asks for another person's request, or for a historical row with no owner, gets HTTP 404 `{"detail":"Request not found"}`, the same body as a missing id.
 
 | Role | Create | List and detail | Assign | Status | Note | Activity |
 | --- | --- | --- | --- | --- | --- | --- |
 | staff | Unowned intake (`owner_user_id` null) | All rows, including historical | Yes | Yes | Read and edit | Full, including `actor_user_id` |
-| student_employee | No | All rows, without `clarification_note` | Yes | No | No | All event types, no note text, no `actor_user_id` |
-| student | Owns the new row | Own rows only | No | No | No | Own `created` and `status_changed` events, no actor and no assignee |
+| student_employee | No | All rows, without `clarification_note` | Yes | No | No | Request events, plus follow-up events only while that follow-up is assigned to them. No note text, no `actor_user_id` |
+| student | Owns the new row | Own rows only | No | No | No | Own `created` and `status_changed` events. No follow-up events, no actor, and no assignee |
 
 `POST /api/auth/login` accepts `{"username","password"}`. Unknown user, wrong password, and inactive account all return HTTP 401 `{"detail":"Invalid username or password."}`. The session token is only in the `auk_session` cookie: HttpOnly, `SameSite=Lax`, `Path=/`, `Max-Age` equal to the absolute lifetime. `Secure` is off unless `AUK_COOKIE_SECURE` is true. Set that to true before serving the API over HTTPS. The database stores the SHA-256 hex digest of the cookie value, not the value itself. Login and `GET /api/auth/me` return `id`, `username`, `display_name`, `role`, `csrf_token`, and `staff_label` when the role is staff. They do not return the session token, the password, or the password hash.
 
@@ -389,6 +389,30 @@ Trusted browser origins come from `AUK_CORS_ORIGINS` (or `CORS_ORIGINS` when the
 
 There is no login rate limit and no account lockout. There is no Microsoft sign-in. See `docs/DECISIONS.md`.
 
+## Follow-ups (Phase D1C.1)
+
+The API stores follow-ups. The screens do not show them yet. One follow-up belongs to one request and one assignee. The stored statuses are `Pending`, `Completed`, and `Cancelled`. Overdue is not stored. A row is overdue when it is pending and its due date is before today's calendar date in `Asia/Kuwait` (UTC+3, no daylight-saving change). A pending follow-up due today is not overdue. Upcoming means pending and due from today through seven days ahead, including today, so due today is also upcoming. Overdue, due today, and upcoming are subsets of pending. Overdue does not overlap due today or upcoming. Completed and cancelled are separate from pending.
+
+Only an active `staff` or `student_employee` account can be assigned. Creating, editing, completing, or cancelling a follow-up does not change the parent request's status.
+
+| Role | View | Create and edit | Complete | Cancel | Summary | Assignees |
+| --- | --- | --- | --- | --- | --- | --- |
+| staff | All | Yes. Edit is pending only | Pending only | Pending only | All counters | Active staff and student employees |
+| student_employee | Assigned to that account | No | Own pending follow-ups | No | Own counters | No |
+| student | No | No | No | No | No | No |
+
+A missing session is HTTP 401. A role that cannot perform the action is HTTP 403. A student employee who opens a follow-up assigned to someone else gets HTTP 404 `{"detail":"Follow-up not found"}`, the same body as a missing id. Students receive HTTP 403 on these routes.
+
+`POST /api/requests/{request_id}/follow-ups` accepts `assigned_user_id`, `description`, and `due_date` (`YYYY-MM-DD`). Status, the creator, completion fields, ids, and timestamps are extra fields and are HTTP 422. The new row is Pending.
+
+`PATCH /api/follow-ups/{followup_id}` accepts any of those three fields. Sending the stored values again does not write an event and does not change `updated_at`. Only a pending row can be edited. `POST /api/follow-ups/{followup_id}/complete` requires a non-blank `completion_note`. The server records the signed-in account and the time. `POST /api/follow-ups/{followup_id}/cancel` accepts an empty JSON object. Completed and cancelled rows stay that way. A second complete or cancel, or any other terminal change that loses the race, is HTTP 409 `{"detail":"Follow-up is no longer pending."}` and does not write another event.
+
+`GET /api/follow-ups` is the queue, soonest due date first. Query parameters are `limit` (default 20, maximum 100), `offset`, `status` (`Pending`, `Completed`, `Cancelled`, `overdue`, `due_today`, or `upcoming`), `assigned_user_id`, `request_id`, `due_from`, and `due_to`. `GET /api/requests/{request_id}/follow-ups` lists that request and is not paged. `GET /api/follow-ups/summary` returns `pending`, `overdue`, `due_today`, `upcoming`, `completed`, `cancelled`, and an `overlaps` string. `GET /api/follow-ups/assignees` is staff only.
+
+Activity types are `followup_created`, `followup_edited`, `followup_completed`, and `followup_cancelled`. `followup_id` on the event points at that follow-up. `previous_value` and `new_value` are a status or the names of the fields an edit changed. They do not contain the description or the completion note. Staff see every follow-up event. Student employees see those events only for follow-ups currently assigned to them. Students see none. The follow-up write and its event commit in the same transaction. Mutations use the session cookie and `X-CSRF-Token`.
+
+Schema version is 4. Version 3 stays a separate constant. Startup adds `follow_ups` and rebuilds `request_events` when the event-type check or `followup_id` is missing, copying event ids, timestamps, actors, and values. Older rows keep a null `followup_id`. A database that is not yet version 4 is copied to `<stem>.d1c-premigration-<UTC timestamp>.db` before it is changed. A second startup does not write another copy. `PRAGMA user_version` is never lowered.
+
 ## Configuration
 
 | Variable | Where | Default |
@@ -407,4 +431,4 @@ There is no login rate limit and no account lockout. There is no Microsoft sign-
 
 ## Scope
 
-Phase A is the shell, health endpoint, and SQLite initialization. Phase B1 is the request table and the create, list, and detail endpoints. Phase B2 is the Create Request page. Phase B3 is the request list, search, filters, and detail page. Phase C1 is the assignment, note, status, and activity API. Phase C2 is the request-management screen and the assignee column on the list. Phase D1A is backend authentication and authorization. Phase D1B is the signed-in frontend and the three role portals. Follow-ups and reports are not in this phase. The API omits `clarification_note` for every role except staff, and the page does not render a note for those roles. See `docs/DECISIONS.md` and `HANDOFF.md`.
+Phase A is the shell, health endpoint, and SQLite initialization. Phase B1 is the request table and the create, list, and detail endpoints. Phase B2 is the Create Request page. Phase B3 is the request list, search, filters, and detail page. Phase C1 is the assignment, note, status, and activity API. Phase C2 is the request-management screen and the assignee column on the list. Phase D1A is backend authentication and authorization. Phase D1B is the signed-in frontend and the three role portals. Phase D1C.1 is the follow-up API. The frontend does not show follow-ups yet. Reports are not in this phase. The API omits `clarification_note` for every role except staff, and the page does not render a note for those roles. See `docs/DECISIONS.md` and `HANDOFF.md`.

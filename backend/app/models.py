@@ -11,9 +11,19 @@ from __future__ import annotations
 
 import enum
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
-from sqlalchemy import Boolean, CheckConstraint, ForeignKey, Integer, String, UniqueConstraint, event
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    Date,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    UniqueConstraint,
+    event,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import DateTime, TypeDecorator
 
@@ -38,6 +48,9 @@ ROLE_MAX_LENGTH = 32
 ACTOR_TYPE_MAX_LENGTH = 16
 TOKEN_HASH_MAX_LENGTH = 64
 CSRF_TOKEN_MAX_LENGTH = 128
+FOLLOWUP_DESCRIPTION_MAX_LENGTH = 4000
+FOLLOWUP_COMPLETION_NOTE_MAX_LENGTH = 2000
+FOLLOWUP_STATUS_MAX_LENGTH = 16
 
 # Historical and migration-backfill label. New authenticated events do not use it.
 DEMO_ACTOR = "demo-system"
@@ -91,11 +104,37 @@ class UserRole(str, enum.Enum):
 
 
 class RequestEventType(str, enum.Enum):
-    """Append-only activity types. Note text is never an event value."""
+    """Append-only activity types. Note text is never an event value.
+
+    Follow-up events name the action. They do not store a description or a
+    completion note. ``followup_id`` on the row ties the event to one follow-up.
+    """
 
     CREATED = "created"
     ASSIGNMENT_CHANGED = "assignment_changed"
     STATUS_CHANGED = "status_changed"
+    FOLLOWUP_CREATED = "followup_created"
+    FOLLOWUP_EDITED = "followup_edited"
+    FOLLOWUP_COMPLETED = "followup_completed"
+    FOLLOWUP_CANCELLED = "followup_cancelled"
+
+
+class FollowUpStatus(str, enum.Enum):
+    """Stored follow-up statuses. Overdue is not stored."""
+
+    PENDING = "Pending"
+    COMPLETED = "Completed"
+    CANCELLED = "Cancelled"
+
+
+FOLLOWUP_EVENT_TYPES = frozenset(
+    {
+        RequestEventType.FOLLOWUP_CREATED.value,
+        RequestEventType.FOLLOWUP_EDITED.value,
+        RequestEventType.FOLLOWUP_COMPLETED.value,
+        RequestEventType.FOLLOWUP_CANCELLED.value,
+    }
+)
 
 
 def utc_now() -> datetime:
@@ -139,6 +178,7 @@ _STATUS_SQL = _sql_string_list(tuple(item.value for item in RequestStatus))
 _ASSIGNEE_SQL = _sql_string_list(tuple(item.value for item in RequestAssignee))
 _EVENT_TYPE_SQL = _sql_string_list(tuple(item.value for item in RequestEventType))
 _ROLE_SQL = _sql_string_list(tuple(item.value for item in UserRole))
+_FOLLOWUP_STATUS_SQL = _sql_string_list(tuple(item.value for item in FollowUpStatus))
 
 
 class StudentRequest(Base):
@@ -358,6 +398,106 @@ class UserSession(Base):
     revoked_at: Mapped[datetime | None] = mapped_column(UtcDateTime(), nullable=True, default=None)
 
 
+class FollowUp(Base):
+    """One staff follow-up on a request.
+
+    Status is only Pending, Completed, or Cancelled. A pending row whose
+    due date is before today's Asia/Kuwait calendar date is overdue, and that
+    word is not stored. Completing records the account, the time, and a note.
+    Cancelling leaves those three empty. The parent request status is not a
+    column here and is not updated when this row changes.
+    """
+
+    __tablename__ = "follow_ups"
+    __table_args__ = (
+        CheckConstraint(
+            f"status IN ({_FOLLOWUP_STATUS_SQL})",
+            name="ck_follow_ups_status",
+        ),
+        CheckConstraint(
+            "length(trim(description)) > 0",
+            name="ck_follow_ups_description_nonempty",
+        ),
+        CheckConstraint(
+            f"length(description) <= {FOLLOWUP_DESCRIPTION_MAX_LENGTH}",
+            name="ck_follow_ups_description_length",
+        ),
+        CheckConstraint(
+            "completion_note IS NULL OR ("
+            "length(trim(completion_note)) > 0 AND "
+            f"length(completion_note) <= {FOLLOWUP_COMPLETION_NOTE_MAX_LENGTH})",
+            name="ck_follow_ups_completion_note_length",
+        ),
+        CheckConstraint(
+            "("
+            f"status = '{FollowUpStatus.PENDING.value}' "
+            "AND completed_at IS NULL AND completed_by_user_id IS NULL "
+            "AND completion_note IS NULL"
+            ") OR ("
+            f"status = '{FollowUpStatus.COMPLETED.value}' "
+            "AND completed_at IS NOT NULL AND completed_by_user_id IS NOT NULL "
+            "AND completion_note IS NOT NULL"
+            ") OR ("
+            f"status = '{FollowUpStatus.CANCELLED.value}' "
+            "AND completed_at IS NULL AND completed_by_user_id IS NULL "
+            "AND completion_note IS NULL"
+            ")",
+            name="ck_follow_ups_completion_state",
+        ),
+        Index("ix_follow_ups_request_id", "request_id"),
+        Index("ix_follow_ups_assigned_user_id", "assigned_user_id"),
+        Index("ix_follow_ups_status", "status"),
+        Index("ix_follow_ups_due_date", "due_date"),
+        Index(
+            "ix_follow_ups_assigned_status_due",
+            "assigned_user_id",
+            "status",
+            "due_date",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    request_id: Mapped[int] = mapped_column(ForeignKey("requests.id"), nullable=False)
+    assigned_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
+    description: Mapped[str] = mapped_column(
+        String(FOLLOWUP_DESCRIPTION_MAX_LENGTH),
+        nullable=False,
+    )
+    due_date: Mapped[date] = mapped_column(Date, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(FOLLOWUP_STATUS_MAX_LENGTH),
+        nullable=False,
+        default=FollowUpStatus.PENDING.value,
+    )
+    created_by_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime(), nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        UtcDateTime(),
+        nullable=False,
+        default=utc_now,
+        onupdate=utc_now,
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(UtcDateTime(), nullable=True, default=None)
+    completed_by_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id"),
+        nullable=True,
+        default=None,
+    )
+    completion_note: Mapped[str | None] = mapped_column(
+        String(FOLLOWUP_COMPLETION_NOTE_MAX_LENGTH),
+        nullable=True,
+        default=None,
+    )
+
+
+@event.listens_for(FollowUp, "before_insert")
+def _stamp_followup_on_insert(_mapper: object, _connection: object, target: FollowUp) -> None:
+    """Give a new row one UTC instant for both timestamp columns."""
+    now = utc_now()
+    target.created_at = now
+    target.updated_at = now
+
+
 class RequestEvent(Base):
     """One append-only activity row for a request.
 
@@ -414,3 +554,10 @@ class RequestEvent(Base):
         index=True,
     )
     created_at: Mapped[datetime] = mapped_column(UtcDateTime(), nullable=False, default=utc_now)
+    # Null on request events. Set on follow-up events so the row points at one follow-up.
+    followup_id: Mapped[int | None] = mapped_column(
+        ForeignKey("follow_ups.id"),
+        nullable=True,
+        default=None,
+        index=True,
+    )

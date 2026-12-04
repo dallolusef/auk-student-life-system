@@ -6,17 +6,23 @@ and one ``created`` backfill row per request that does not already have one.
 Version 2 adds ``users``, ``sessions``, ``requests.owner_user_id``, and the
 activity actor columns. Version 3 adds nullable ``users.student_id`` and
 ``users.student_email`` plus unique indexes. It does not fill those columns
-and it does not rewrite requests or activity rows.
+and it does not rewrite requests or activity rows. Version 4 adds
+``follow_ups`` and a nullable ``request_events.followup_id``. The activity
+event-type check cannot grow with ``ALTER TABLE``, so a pre-version-4
+``request_events`` table is rebuilt in the same transaction. Event ids,
+timestamps, actors, and values are copied. Old rows keep a null follow-up id.
 
-Nothing here deletes requests or activity rows, and nothing writes a
-``user_version`` lower than the value already stored. ``user_version`` 0 is
-the unstamped Phase B file. The runner chains version 0 to 1 to 2 to 3.
+Nothing here deletes requests, users, sessions, or activity rows, and nothing
+writes a ``user_version`` lower than the value already stored. ``user_version``
+0 is the unstamped Phase B file. The runner chains version 0 to 1 to 2 to 3
+to 4. ``_V3_VERSION`` stays 3. ``SCHEMA_VERSION`` is the latest version.
 
 The Phase C1 ``actor`` check allowed only ``demo-system``. SQLite cannot drop
 a CHECK, so a version-1 ``request_events`` table is rebuilt inside the same
 transaction: new table, copy, row-count check, foreign-key check, integrity
 check, swap, and indexes. A table that already has ``actor_user_id`` is left
-in place. Append-only is still an API rule. A trigger that blocked UPDATE
+for the version-4 rebuild when ``followup_id`` or the expanded event check is
+missing. Append-only is still an API rule. A trigger that blocked UPDATE
 would also block the ordering test that rewrites a fixture timestamp, so no
 trigger is installed.
 """
@@ -35,6 +41,7 @@ from app.models import (
     ACTOR_TYPE_SYSTEM,
     CLARIFICATION_NOTE_MAX_LENGTH,
     DEMO_ACTOR,
+    FollowUp,
     RequestAssignee,
     RequestEvent,
     RequestEventType,
@@ -44,9 +51,14 @@ from app.models import (
     UserSession,
 )
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 _V1_VERSION = 1
 _V2_VERSION = 2
+_V3_VERSION = 3
+_EVENT_SNAPSHOT_SQL = (
+    "id, request_id, event_type, previous_value, new_value, "
+    "actor, actor_type, actor_user_id, created_at"
+)
 
 
 def _sql_string_list(values: tuple[str, ...]) -> str:
@@ -60,7 +72,7 @@ def _sqlite_file(database_url: str) -> Path | None:
 
 
 def _column_names(connection: Connection, table: str) -> set[str]:
-    if table not in {"requests", "request_events", "users", "sessions"}:
+    if table not in {"requests", "request_events", "users", "sessions", "follow_ups"}:
         raise ValueError(f"Unexpected table name: {table}")
     rows = connection.execute(text(f"PRAGMA table_info({table})")).fetchall()
     return {row[1] for row in rows}
@@ -194,10 +206,10 @@ def _needs_v3_backup(path: Path) -> bool:
             return False
         version = int(connection.execute("PRAGMA user_version").fetchone()[0])
         if "users" not in tables:
-            return version < SCHEMA_VERSION
+            return version < _V3_VERSION
         columns = {row[1] for row in connection.execute("PRAGMA table_info(users)")}
         if (
-            version >= SCHEMA_VERSION
+            version >= _V3_VERSION
             and "student_id" in columns
             and "student_email" in columns
         ):
@@ -221,6 +233,48 @@ def backup_pre_v3_sqlite_file(database_url: str) -> Path | None:
     return _backup_sqlite_file(path, "d1b-premigration")
 
 
+def _needs_v4_backup(path: Path) -> bool:
+    """True when an on-disk database is not yet at schema version 4."""
+    if not path.is_file() or path.stat().st_size == 0:
+        return False
+    connection = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    try:
+        tables = {
+            row[0]
+            for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+        if "requests" not in tables:
+            return False
+        version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+        event_columns: set[str] = set()
+        if "request_events" in tables:
+            event_columns = {row[1] for row in connection.execute("PRAGMA table_info(request_events)")}
+        if (
+            version >= SCHEMA_VERSION
+            and "follow_ups" in tables
+            and "followup_id" in event_columns
+        ):
+            return False
+        return True
+    finally:
+        connection.close()
+
+
+def backup_pre_v4_sqlite_file(database_url: str) -> Path | None:
+    """Copy a database that is not yet schema version 4.
+
+    The copy is ``<stem>.d1c-premigration-<utc timestamp><suffix>``. A file
+    that is already version 4, with ``follow_ups`` and
+    ``request_events.followup_id``, is not copied. A second startup does not
+    write another copy. The original is never deleted. Existing request rows,
+    users, sessions, and activity rows stay in place.
+    """
+    path = _sqlite_file(database_url)
+    if path is None or not _needs_v4_backup(path):
+        return None
+    return _backup_sqlite_file(path, "d1c-premigration")
+
+
 def _apply_v1(connection: Connection) -> None:
     """Add C1 columns, create activity when missing, and backfill later.
 
@@ -231,6 +285,7 @@ def _apply_v1(connection: Connection) -> None:
     if "requests" not in tables:
         raise RuntimeError("requests table is missing; refusing to migrate")
 
+    _ensure_follow_ups_table(connection)
     columns = _column_names(connection, "requests")
     if "assigned_to" not in columns:
         allowed = _sql_string_list(tuple(item.value for item in RequestAssignee))
@@ -258,6 +313,13 @@ def _apply_v1(connection: Connection) -> None:
 def _ensure_account_tables(connection: Connection) -> None:
     User.__table__.create(connection, checkfirst=True)
     UserSession.__table__.create(connection, checkfirst=True)
+
+
+def _ensure_follow_ups_table(connection: Connection) -> None:
+    """Create ``follow_ups`` when it is missing. Rows are never backfilled."""
+    if "requests" not in _table_names(connection):
+        return
+    FollowUp.__table__.create(connection, checkfirst=True)
 
 
 def _add_student_identity_columns(connection: Connection) -> None:
@@ -327,6 +389,7 @@ def _rebuild_request_events_if_needed(connection: Connection) -> None:
     metadata = MetaData()
     User.__table__.to_metadata(metadata)
     StudentRequest.__table__.to_metadata(metadata)
+    FollowUp.__table__.to_metadata(metadata)
     replacement = RequestEvent.__table__.to_metadata(metadata, name="request_events_v2")
     replacement.indexes.clear()
     replacement.create(connection)
@@ -377,6 +440,102 @@ def _rebuild_request_events_if_needed(connection: Connection) -> None:
     _check_integrity(connection)
 
 
+def _event_snapshot(connection: Connection, table: str) -> list[tuple[object, ...]]:
+    if table not in {"request_events", "request_events_v4"}:
+        raise ValueError(f"Unexpected event table: {table}")
+    return list(
+        connection.execute(
+            text(f"SELECT {_EVENT_SNAPSHOT_SQL} FROM {table} ORDER BY id")
+        ).fetchall()
+    )
+
+
+def _rebuild_request_events_for_followups(connection: Connection) -> None:
+    """Expand the event-type check and add nullable ``followup_id``.
+
+    SQLite cannot change a CHECK with ``ALTER TABLE``. The rebuild copies
+    every existing event inside the caller's transaction, then checks the
+    copied ids, timestamps, actors, and values before swapping the tables.
+    Historical rows get a null ``followup_id``. A table that already has the
+    column and the follow-up event types is left in place.
+    """
+    if "request_events" not in _table_names(connection):
+        _ensure_follow_ups_table(connection)
+        RequestEvent.__table__.create(connection)
+        return
+    columns = _column_names(connection, "request_events")
+    table_sql = connection.execute(
+        text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'request_events'")
+    ).scalar_one()
+    if "followup_id" in columns and "followup_created" in (table_sql or ""):
+        return
+    if "actor_type" not in columns or "actor_user_id" not in columns:
+        raise RuntimeError(
+            "Refusing to rebuild request_events for follow-ups because actor columns are missing"
+        )
+
+    _ensure_follow_ups_table(connection)
+    old_rows = _event_snapshot(connection, "request_events")
+    followup_select = "followup_id" if "followup_id" in columns else "NULL"
+    metadata = MetaData()
+    User.__table__.to_metadata(metadata)
+    StudentRequest.__table__.to_metadata(metadata)
+    FollowUp.__table__.to_metadata(metadata)
+    replacement = RequestEvent.__table__.to_metadata(metadata, name="request_events_v4")
+    replacement.indexes.clear()
+    replacement.create(connection)
+    connection.execute(
+        text(
+            f"""
+            INSERT INTO request_events_v4 (
+                id,
+                request_id,
+                event_type,
+                previous_value,
+                new_value,
+                actor,
+                actor_type,
+                actor_user_id,
+                created_at,
+                followup_id
+            )
+            SELECT
+                id,
+                request_id,
+                event_type,
+                previous_value,
+                new_value,
+                actor,
+                actor_type,
+                actor_user_id,
+                created_at,
+                {followup_select}
+            FROM request_events
+            """
+        )
+    )
+    copied_rows = _event_snapshot(connection, "request_events_v4")
+    if copied_rows != old_rows:
+        raise RuntimeError(
+            "request_events rebuild did not preserve event ids, timestamps, actors, and values"
+        )
+    if followup_select == "NULL":
+        linked = connection.execute(
+            text("SELECT COUNT(*) FROM request_events_v4 WHERE followup_id IS NOT NULL")
+        ).scalar_one()
+        if int(linked) != 0:
+            raise RuntimeError("request_events rebuild invented a follow-up id")
+    _check_integrity(connection)
+    connection.execute(text("DROP TABLE request_events"))
+    connection.execute(text("ALTER TABLE request_events_v4 RENAME TO request_events"))
+    swapped = _event_snapshot(connection, "request_events")
+    if swapped != old_rows:
+        raise RuntimeError(
+            f"request_events rebuild kept {len(swapped)} rows; expected {len(old_rows)}"
+        )
+    _check_integrity(connection)
+
+
 def _ensure_indexes(connection: Connection) -> None:
     connection.execute(
         text(
@@ -392,10 +551,45 @@ def _ensure_indexes(connection: Connection) -> None:
     )
     connection.execute(
         text(
+            "CREATE INDEX IF NOT EXISTS ix_request_events_followup_id "
+            "ON request_events (followup_id)"
+        )
+    )
+    connection.execute(
+        text(
             "CREATE INDEX IF NOT EXISTS ix_requests_owner_user_id "
             "ON requests (owner_user_id)"
         )
     )
+    if "follow_ups" in _table_names(connection):
+        connection.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_follow_ups_request_id "
+                "ON follow_ups (request_id)"
+            )
+        )
+        connection.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_follow_ups_assigned_user_id "
+                "ON follow_ups (assigned_user_id)"
+            )
+        )
+        connection.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_follow_ups_status ON follow_ups (status)"
+            )
+        )
+        connection.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_follow_ups_due_date ON follow_ups (due_date)"
+            )
+        )
+        connection.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_follow_ups_assigned_status_due "
+                "ON follow_ups (assigned_user_id, status, due_date)"
+            )
+        )
 
 
 def _backfill_created_events(connection: Connection) -> None:
@@ -440,19 +634,21 @@ def _backfill_created_events(connection: Connection) -> None:
 
 
 def apply_schema_migrations(connection: Connection) -> None:
-    """Apply versions 1, 2, and 3 inside the caller's transaction.
+    """Apply versions 1, 2, 3, and 4 inside the caller's transaction.
 
     Idempotent column and table checks make a second call a no-op aside from
     the created-event backfill, which still skips requests that already have
-    a ``created`` row. ``user_version`` is raised toward 3 when it was lower.
-    It is never lowered, including when it is already above 3. Version 3 does
-    not write student ids or emails.
+    a ``created`` row. ``user_version`` is raised toward 4 when it was lower.
+    It is never lowered, including when it is already above 4. Version 3 does
+    not write student ids or emails. Version 4 does not invent follow-ups.
     """
     current = _user_version(connection)
     _ensure_account_tables(connection)
     _apply_v1(connection)
     _add_owner_column(connection)
+    _ensure_follow_ups_table(connection)
     _rebuild_request_events_if_needed(connection)
+    _rebuild_request_events_for_followups(connection)
     _ensure_indexes(connection)
     _add_student_identity_columns(connection)
     _backfill_created_events(connection)
@@ -462,5 +658,8 @@ def apply_schema_migrations(connection: Connection) -> None:
     if current < _V2_VERSION:
         _set_user_version(connection, _V2_VERSION)
         current = _V2_VERSION
+    if current < _V3_VERSION:
+        _set_user_version(connection, _V3_VERSION)
+        current = _V3_VERSION
     if current < SCHEMA_VERSION:
         _set_user_version(connection, SCHEMA_VERSION)

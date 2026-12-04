@@ -1,9 +1,9 @@
 """SQLAlchemy 2.x setup for the local SQLite database.
 
 ``init_db`` creates the database file, runs ``create_all`` for missing tables,
-then runs the idempotent migration through schema version 2. ``create_all``
+then runs the idempotent migration through schema version 4. ``create_all``
 does not add columns to a table that already exists. The migration does that
-with ``ALTER TABLE`` and, when the activity actor check must change, rebuilds
+with ``ALTER TABLE`` and, when an activity check must change, rebuilds
 ``request_events`` without deleting its rows. It does not drop ``requests``
 and it does not create accounts.
 """
@@ -71,10 +71,11 @@ def init_db(url: str | None = None) -> Engine:
 
     Importing the models registers them on ``Base`` before ``create_all``.
     ``create_all`` adds a missing table and does not drop rows or rewrite
-    ``requests``.     The migration then applies versions 1, 2, and 3 when
+    ``requests``. The migration then applies versions 1, 2, 3, and 4 when
     needed, backfills creation events, and raises ``PRAGMA user_version``
     without ever lowering it. Version 3 adds nullable account identity
-    columns and does not fill them.
+    columns and does not fill them. Version 4 adds ``follow_ups`` and links
+    new activity rows with ``followup_id``. It does not invent follow-ups.
 
     Phase B1 set ``user_version`` back to 0 on every call. That write is
     gone. This function does not create user accounts.
@@ -85,12 +86,14 @@ def init_db(url: str | None = None) -> Engine:
         backup_legacy_sqlite_file,
         backup_pre_v2_sqlite_file,
         backup_pre_v3_sqlite_file,
+        backup_pre_v4_sqlite_file,
     )
 
     database_url = url or get_database_url()
     backup_legacy_sqlite_file(database_url)
     backup_pre_v2_sqlite_file(database_url)
     backup_pre_v3_sqlite_file(database_url)
+    backup_pre_v4_sqlite_file(database_url)
     bound = init_engine(database_url)
     Base.metadata.create_all(bind=bound)
     with bound.begin() as connection:

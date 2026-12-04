@@ -1,8 +1,8 @@
 """FastAPI application for Milestone 0.
 
 ``GET /api/health`` reports process and SQLite status and stays public.
-Everything under ``/api/requests`` requires a session. ``/api/auth`` logs
-in, logs out, and reports the current account.
+Everything under ``/api/requests`` and ``/api/follow-ups`` requires a session.
+``/api/auth`` logs in, logs out, and reports the current account.
 """
 
 from contextlib import asynccontextmanager
@@ -15,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.auth import router as auth_router
 from app.config import APP_NAME, APP_VERSION, get_cors_origins
 from app.database import check_database, init_db
+from app.followups import router as followups_router
 from app.requests import router as requests_router
 from app.schemas import DatabaseHealth, HealthResponse
 
@@ -37,6 +38,7 @@ app.add_middleware(
 
 app.include_router(auth_router)
 app.include_router(requests_router)
+app.include_router(followups_router)
 
 
 @app.get("/api/health", response_model=HealthResponse)

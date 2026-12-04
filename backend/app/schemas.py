@@ -1,6 +1,6 @@
 """Pydantic models for the API."""
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -8,10 +8,13 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from app.models import (
     CLARIFICATION_NOTE_MAX_LENGTH,
     DESCRIPTION_MAX_LENGTH,
+    FOLLOWUP_COMPLETION_NOTE_MAX_LENGTH,
+    FOLLOWUP_DESCRIPTION_MAX_LENGTH,
     STUDENT_CONTACT_MAX_LENGTH,
     STUDENT_ID_MAX_LENGTH,
     STUDENT_NAME_MAX_LENGTH,
     SUBJECT_MAX_LENGTH,
+    FollowUpStatus,
     RequestAssignee,
     RequestCategory,
     RequestEventType,
@@ -328,9 +331,152 @@ class RequestEventReadStudentEmployee(BaseModel):
     actor: str
     actor_type: Literal["system", "user"]
     created_at: datetime
+    followup_id: int | None = None
 
 
 class RequestEventReadStaff(RequestEventReadStudentEmployee):
     """Full activity row, including the acting account id when there is one."""
 
     actor_user_id: int | None = None
+
+
+def _positive_user_id(value: object) -> object:
+    """Reject bools and non-integers. ``None`` is handled by the caller."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("assigned_user_id must be an integer")
+    if value < 1:
+        raise ValueError("assigned_user_id must be a positive integer")
+    return value
+
+
+def _calendar_date(value: object) -> object:
+    """Accept ``YYYY-MM-DD`` only. A datetime is not a due date."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        raise ValueError("due_date must be a calendar date (YYYY-MM-DD)")
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if len(text) != 10:
+            raise ValueError("due_date must be a calendar date (YYYY-MM-DD)")
+        try:
+            return date.fromisoformat(text)
+        except ValueError as exc:
+            raise ValueError("due_date must be a calendar date (YYYY-MM-DD)") from exc
+    raise ValueError("due_date must be a calendar date (YYYY-MM-DD)")
+
+
+class FollowUpCreate(BaseModel):
+    """Fields a staff account may send when creating a follow-up.
+
+    Status, ids, the creator, completion fields, and timestamps are
+    server-owned. Any extra field is rejected.
+    """
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    assigned_user_id: int
+    description: str = Field(min_length=1, max_length=FOLLOWUP_DESCRIPTION_MAX_LENGTH)
+    due_date: date
+
+    @field_validator("assigned_user_id", mode="before")
+    @classmethod
+    def assigned_user_id_must_be_int(cls, value: object) -> object:
+        if value is None:
+            raise ValueError("assigned_user_id must be an integer")
+        return _positive_user_id(value)
+
+    @field_validator("due_date", mode="before")
+    @classmethod
+    def due_date_must_be_calendar_date(cls, value: object) -> object:
+        if value is None:
+            raise ValueError("due_date must be a calendar date (YYYY-MM-DD)")
+        return _calendar_date(value)
+
+
+class FollowUpUpdate(BaseModel):
+    """Partial edit of a pending follow-up. Omitted fields stay as stored.
+
+    ``null`` is rejected. Status and completion fields are not accepted.
+    """
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    assigned_user_id: int | None = None
+    description: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=FOLLOWUP_DESCRIPTION_MAX_LENGTH,
+    )
+    due_date: date | None = None
+
+    @field_validator("assigned_user_id", mode="before")
+    @classmethod
+    def assigned_user_id_must_be_int(cls, value: object) -> object:
+        return _positive_user_id(value)
+
+    @field_validator("due_date", mode="before")
+    @classmethod
+    def due_date_must_be_calendar_date(cls, value: object) -> object:
+        return _calendar_date(value)
+
+
+class FollowUpComplete(BaseModel):
+    """Completion note. The completing account and the time are server-owned."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    completion_note: str = Field(min_length=1, max_length=FOLLOWUP_COMPLETION_NOTE_MAX_LENGTH)
+
+
+class FollowUpCancel(BaseModel):
+    """Empty body. A reason is not stored on the follow-up."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class FollowUpRead(BaseModel):
+    """One follow-up. ``is_overdue`` and ``is_due_today`` are computed."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    request_id: int
+    assigned_user_id: int
+    assignee_display_name: str | None = None
+    assignee_username: str | None = None
+    assignee_role: str | None = None
+    description: str
+    due_date: date
+    status: FollowUpStatus
+    is_overdue: bool
+    is_due_today: bool
+    created_by_user_id: int
+    created_at: datetime
+    updated_at: datetime
+    completed_at: datetime | None = None
+    completed_by_user_id: int | None = None
+    completion_note: str | None = None
+
+
+class FollowUpAssigneeRead(BaseModel):
+    """An account that may be assigned a follow-up."""
+
+    id: int
+    username: str
+    display_name: str
+    role: Literal["staff", "student_employee"]
+
+
+FollowUpListStatus = Literal[
+    "Pending",
+    "Completed",
+    "Cancelled",
+    "overdue",
+    "due_today",
+    "upcoming",
+]

@@ -320,3 +320,41 @@ A student must not type the person the request is about. `users.student_id` and 
 `POST /api/requests` for a student accepts `category`, `subject`, and `description`. `student_name`, `student_id`, and `student_contact` are extra fields and are HTTP 422, and no row is written. The stored name is `display_name`, the stored id is `student_id`, and the stored contact is the normalized `student_email`. `owner_user_id` is the session user. If either identity column is null, the response is HTTP 409 `Your account has no registered student identity. Contact Student Life.` Staff creation is still the six-field unowned intake. Login and `GET /api/auth/me` include `student_id` and `student_email` for students, including null when they are unset, and omit both keys for every other role.
 
 The demo seed sets Layla to `DEMO-2026-001` / `layla.demo@example.com` and Omar to `DEMO-2026-002` / `omar.demo@example.com`. Running it again fills those values on existing demo students and does not change a password hash unless `--reset-passwords` is passed. A uniqueness clash stops the command and does not overwrite the other account. Historical request rows, including one created under the old form with another name, are not rewritten.
+
+## Phase D1C.1 — backend follow-ups
+
+### Stored status and the Kuwait calendar
+
+`follow_ups.status` is `Pending`, `Completed`, or `Cancelled`. Overdue is not a stored value. Kuwait is `Asia/Kuwait`, UTC+3, with no daylight-saving change, so the local date rolls at 21:00 UTC. A pending follow-up is overdue when its due date is before that calendar date. A pending follow-up due today is not overdue.
+
+Upcoming is pending and due from today through seven days ahead, including today. Due today is therefore inside upcoming. Overdue, due today, and upcoming are each subsets of pending. Overdue does not overlap due today or upcoming. Completed and cancelled are counted on their own. The summary payload repeats that in `overlaps` so a client does not add the subsets to pending.
+
+The queue is sorted by due date, then id, soonest first. `status=Pending` is the stored status and includes overdue and due-today rows. The computed filters are `overdue`, `due_today`, and `upcoming`.
+
+### Who can be assigned
+
+The assignee must be an active `staff` or `student_employee` account at the moment of create or reassign. A student, a missing id, and an inactive account are HTTP 422, and the row is not written. Leaving the assignee unchanged does not re-check that rule, so a person who is later deactivated can remain on an existing row until someone reassigns it. The database does not join `users.is_active` into a CHECK. A trigger would have been a second copy of the role rule and would have blocked fixture updates the way an append-only trigger would. The completion CHECK does require that a completed row has a note, a time, and a completing account, and that pending and cancelled rows have none of those.
+
+### Permissions
+
+Staff see and change every follow-up. Student employees see only rows assigned to their own account, including on the request list, the queue, and the summary. They may complete their own pending rows. They may not create, edit, reassign, or cancel. Students have no operational follow-up route, so those calls are HTTP 403 even when the id does not exist. A student employee who asks for a follow-up assigned to someone else gets HTTP 404 with the same body as a missing id. An employee who can see a row but cannot edit or cancel it gets HTTP 403.
+
+Follow-up changes do not update the parent request's status or `updated_at`.
+
+### Terminal transitions
+
+Complete and cancel are conditional updates: `UPDATE follow_ups SET ... WHERE id = ? AND status = 'Pending'`. If `rowcount` is not 1, the handler rolls back and returns HTTP 409. The activity insert is in that same transaction, so the losing call does not keep an event. A no-op edit compares the stored fields first and writes nothing when they already match. Completed and cancelled rows are not moved back to pending.
+
+### Activity
+
+The event types are `followup_created`, `followup_edited`, `followup_completed`, and `followup_cancelled`. `request_events.followup_id` is set on those rows and left null on request events. Created, completed, and cancelled events store the status in `new_value`. An edit stores the sorted names of the fields that changed (`assigned_user_id`, `description`, `due_date`), not the description text and not the new assignee id. The value column is 64 characters, and putting both an id and a description in it would either overflow or copy the description. The follow-up row itself holds the current assignee, description, and note.
+
+Staff see every follow-up event. Student employees see a follow-up event only when that follow-up is currently assigned to them, including events from before the assignment. Students see none. `followup_id` is left out of the JSON when it is null, so request events keep the keys they had before this phase. The current frontend parser still accepts only the three request event types and rejects unknown keys, so a request that already has follow-up events will not render its activity list until a later frontend change. This phase does not modify `frontend/`.
+
+### Migration
+
+`SCHEMA_VERSION` is 4. `_V3_VERSION` stays 3 so the version-3 backup and the identity-column step do not follow the latest constant. The runner still chains 0 → 1 → 2 → 3 → 4 and refuses to write a lower `user_version`.
+
+SQLite cannot widen the event-type CHECK with `ALTER TABLE`. Version 4 rebuilds `request_events` inside the migration transaction when `followup_id` is missing or the check does not list `followup_created`: create `request_events_v4` from the model without indexes, copy every row, compare ids, timestamps, actors, and values, run `PRAGMA integrity_check` and `PRAGMA foreign_key_check`, drop, rename, and recreate the indexes including `ix_request_events_followup_id`. Historical rows get a null `followup_id`. A table that already has the column and the new check is not rebuilt. A version-1 table is still rebuilt first for the actor columns; that rebuild now uses the version-4 model, so the follow-up step then sees the column and skips.
+
+Startup copies a file that is not yet version 4 to `*.d1c-premigration-*.db` before `create_all`. A fresh file and a file that is already version 4 are not copied. A second startup does not write another copy. The original is not deleted. The migration does not insert follow-ups and does not rewrite requests, users, or sessions.

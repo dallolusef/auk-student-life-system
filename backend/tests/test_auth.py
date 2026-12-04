@@ -574,6 +574,16 @@ def test_every_non_public_route_requires_auth() -> None:
         ("PATCH", "/api/requests/{request_id}/note"): {"clarification_note": "Fictional note"},
         ("PATCH", "/api/requests/{request_id}/status"): {"status": "Pending"},
         ("POST", "/api/auth/logout"): {},
+        ("POST", "/api/requests/{request_id}/follow-ups"): {
+            "assigned_user_id": 1,
+            "description": "Fictional follow-up",
+            "due_date": "2026-12-01",
+        },
+        ("PATCH", "/api/follow-ups/{followup_id}"): {"description": "Fictional follow-up"},
+        ("POST", "/api/follow-ups/{followup_id}/complete"): {
+            "completion_note": "Fictional completion note",
+        },
+        ("POST", "/api/follow-ups/{followup_id}/cancel"): {},
     }
 
     async def _scenario() -> list[tuple[str, str, int]]:
@@ -583,7 +593,7 @@ def test_every_non_public_route_requires_auth() -> None:
             for method, path in discovered:
                 if (method, path) in PUBLIC_ROUTES:
                     continue
-                concrete = path.replace("{request_id}", "1")
+                concrete = path.replace("{request_id}", "1").replace("{followup_id}", "1")
                 response = await client.request(method, concrete, json=bodies.get((method, path)))
                 await response.aread()
                 if response.status_code != 401:

@@ -12,6 +12,7 @@ from datetime import date, datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.orm import Session, object_session
 
 from app import database
 from app.config import COOKIE_NAME
@@ -275,6 +276,12 @@ def test_edit_complete_cancel_and_parent_request_are_isolated() -> None:
             assert edited.json()["status"] == "Pending"
             assert edited.json()["updated_at"] != created.json()["updated_at"]
 
+            blank_note = await staff.request(
+                "POST",
+                f"/api/follow-ups/{followup_id}/complete",
+                json={"completion_note": "   "},
+            )
+            assert blank_note.status_code == 422
             too_long_note = await staff.request(
                 "POST",
                 f"/api/follow-ups/{followup_id}/complete",
@@ -324,12 +331,12 @@ def test_edit_complete_cancel_and_parent_request_are_isolated() -> None:
                 json={"completion_note": NOTE},
             )
             assert complete_cancelled.status_code == 409
-            blank_note = await staff.request(
+            missing_note = await staff.request(
                 "POST",
                 "/api/follow-ups/99999/complete",
                 json={"completion_note": "   "},
             )
-            assert blank_note.status_code == 422
+            assert missing_note.status_code == 404
 
             parent_after = await staff.request("GET", f"/api/requests/{request_id}")
             assert parent_after.json()["status"] == parent["status"]
@@ -967,3 +974,364 @@ def test_upcoming_window_is_seven_days_inclusive(monkeypatch: pytest.MonkeyPatch
     assert summary["overdue"] == 1
     assert summary["due_today"] == 1
     assert summary["upcoming"] == 2
+
+
+SQLITE_MAX = 2**63 - 1
+SQLITE_TOO_BIG = 2**63
+
+
+async def _raw(
+    client,
+    caller,
+    method: str,
+    path: str,
+    *,
+    content: bytes | None = None,
+    include_csrf: bool = True,
+):
+    headers = {"Cookie": f"{COOKIE_NAME}={caller.cookie}"}
+    if include_csrf:
+        headers["X-CSRF-Token"] = caller.csrf
+    if content is not None:
+        headers["Content-Type"] = "application/json"
+    response = await client.request(method, path, content=content, headers=headers)
+    await response.aread()
+    return response
+
+
+def test_employee_complete_loses_to_concurrent_reassignment(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def _scenario() -> None:
+        _add_user(
+            username="hessa.demo",
+            role="staff",
+            display_name="Hessa Demo",
+            staff_label="Hessa",
+        )
+        _add_user(
+            username="samira.employee.demo",
+            role="student_employee",
+            display_name="Samira Demo",
+        )
+        other_id = _add_user(
+            username="omar.employee.demo",
+            role="student_employee",
+            display_name="Omar Demo Employee",
+        )
+        client = await _open_client()
+        try:
+            staff = await _caller(client, "hessa.demo", "staff")
+            samira = await _caller(client, "samira.employee.demo", "student_employee")
+            parent = await _staff_request(staff)
+            created = await staff.request(
+                "POST",
+                f"/api/requests/{parent['id']}/follow-ups",
+                json={
+                    "assigned_user_id": samira.user_id,
+                    "description": DESCRIPTION,
+                    "due_date": DUE,
+                },
+            )
+            assert created.status_code == 201, created.text
+            followup_id = int(created.json()["id"])
+
+            def reassign(followup, _auth) -> None:
+                held = object_session(followup)
+                if held is not None:
+                    held.commit()
+                assert database.engine is not None
+                with Session(database.engine) as session:
+                    session.execute(
+                        text(
+                            "UPDATE follow_ups SET assigned_user_id = :assignee "
+                            "WHERE id = :followup_id"
+                        ),
+                        {"assignee": other_id, "followup_id": followup.id},
+                    )
+                    session.commit()
+
+            monkeypatch.setattr("app.followups._before_pending_transition", reassign)
+            denied = await samira.request(
+                "POST",
+                f"/api/follow-ups/{followup_id}/complete",
+                json={"completion_note": NOTE},
+            )
+            assert denied.status_code == 404
+            assert denied.json()["detail"] == "Follow-up not found"
+            stored = await staff.request("GET", f"/api/requests/{parent['id']}/follow-ups")
+            row = stored.json()["items"][0]
+            assert row["status"] == "Pending"
+            assert row["assigned_user_id"] == other_id
+            assert row["completion_note"] is None
+            assert _count(
+                "SELECT COUNT(*) FROM request_events WHERE event_type = 'followup_completed'"
+            ) == 0
+        finally:
+            await client.aclose()
+
+    _run(_scenario)
+
+
+def test_student_malformed_followup_mutations_are_forbidden() -> None:
+    async def _scenario() -> None:
+        _add_user(
+            username="hessa.demo",
+            role="staff",
+            display_name="Hessa Demo",
+            staff_label="Hessa",
+        )
+        _add_user(
+            username="layla.student.demo",
+            role="student",
+            display_name="Layla Demo Student",
+            student_id="DEMO-2026-001",
+            student_email="layla.demo@example.com",
+        )
+        client = await _open_client()
+        try:
+            staff = await _caller(client, "hessa.demo", "staff")
+            layla = await _caller(client, "layla.student.demo", "student")
+            parent = await _staff_request(staff)
+            request_id = int(parent["id"])
+            created = await staff.request(
+                "POST",
+                f"/api/requests/{request_id}/follow-ups",
+                json={
+                    "assigned_user_id": staff.user_id,
+                    "description": DESCRIPTION,
+                    "due_date": DUE,
+                },
+            )
+            followup_id = int(created.json()["id"])
+            anonymous = await client.post(
+                f"/api/follow-ups/{SQLITE_TOO_BIG}/complete",
+                content=b"{",
+                headers={"Content-Type": "application/json"},
+            )
+            await anonymous.aread()
+            assert anonymous.status_code == 401
+            missing_csrf = await _raw(
+                client,
+                layla,
+                "POST",
+                f"/api/requests/{request_id}/follow-ups",
+                content=b"{",
+                include_csrf=False,
+            )
+            assert missing_csrf.status_code == 403
+            assert missing_csrf.json()["detail"] == "CSRF validation failed."
+            payloads = [
+                ("POST", f"/api/requests/{request_id}/follow-ups", b"{"),
+                ("POST", f"/api/requests/{request_id}/follow-ups", b""),
+                (
+                    "POST",
+                    f"/api/requests/{request_id}/follow-ups",
+                    b'{"assigned_user_id":"nope","description":"x","due_date":"2027-07-15","status":"Pending"}',
+                ),
+                ("PATCH", f"/api/follow-ups/{followup_id}", b"{"),
+                ("PATCH", f"/api/follow-ups/{followup_id}", b'{"not_a_field":1}'),
+                ("POST", f"/api/follow-ups/{followup_id}/complete", b""),
+                ("POST", f"/api/follow-ups/{followup_id}/complete", b'{"completion_note":1}'),
+                ("POST", f"/api/follow-ups/{followup_id}/cancel", b"{"),
+                ("POST", f"/api/follow-ups/{SQLITE_TOO_BIG}/cancel", b"{"),
+            ]
+            for method, path, content in payloads:
+                response = await _raw(client, layla, method, path, content=content)
+                assert response.status_code == 403, (method, path, response.text)
+                assert response.json()["detail"] == "Forbidden."
+            assert _count("SELECT COUNT(*) FROM follow_ups") == 1
+            assert _count(
+                "SELECT COUNT(*) FROM follow_ups WHERE status = 'Pending'"
+            ) == 1
+        finally:
+            await client.aclose()
+
+    _run(_scenario)
+
+
+def test_student_employee_forbidden_mutations_reject_before_validation() -> None:
+    async def _scenario() -> None:
+        _add_user(
+            username="hessa.demo",
+            role="staff",
+            display_name="Hessa Demo",
+            staff_label="Hessa",
+        )
+        _add_user(
+            username="samira.employee.demo",
+            role="student_employee",
+            display_name="Samira Demo",
+        )
+        _add_user(
+            username="omar.employee.demo",
+            role="student_employee",
+            display_name="Omar Demo Employee",
+        )
+        client = await _open_client()
+        try:
+            staff = await _caller(client, "hessa.demo", "staff")
+            samira = await _caller(client, "samira.employee.demo", "student_employee")
+            omar = await _caller(client, "omar.employee.demo", "student_employee")
+            parent = await _staff_request(staff)
+            request_id = int(parent["id"])
+            own = await staff.request(
+                "POST",
+                f"/api/requests/{request_id}/follow-ups",
+                json={
+                    "assigned_user_id": samira.user_id,
+                    "description": DESCRIPTION,
+                    "due_date": DUE,
+                },
+            )
+            hidden = await staff.request(
+                "POST",
+                f"/api/requests/{request_id}/follow-ups",
+                json={
+                    "assigned_user_id": omar.user_id,
+                    "description": "Omar fictional follow-up",
+                    "due_date": "2027-07-20",
+                },
+            )
+            own_id = int(own.json()["id"])
+            hidden_id = int(hidden.json()["id"])
+            create_denied = await _raw(
+                client,
+                samira,
+                "POST",
+                f"/api/requests/{SQLITE_TOO_BIG}/follow-ups",
+                content=b"{",
+            )
+            assert create_denied.status_code == 403
+            edit_own = await _raw(
+                client,
+                samira,
+                "PATCH",
+                f"/api/follow-ups/{own_id}",
+                content=b'{"status":"Completed"}',
+            )
+            assert edit_own.status_code == 403
+            cancel_own = await _raw(
+                client,
+                samira,
+                "POST",
+                f"/api/follow-ups/{own_id}/cancel",
+                content=b'{"reason":"no"}',
+            )
+            assert cancel_own.status_code == 403
+            edit_hidden = await _raw(
+                client,
+                samira,
+                "PATCH",
+                f"/api/follow-ups/{hidden_id}",
+                content=b"{",
+            )
+            assert edit_hidden.status_code == 404
+            complete_hidden = await _raw(
+                client,
+                samira,
+                "POST",
+                f"/api/follow-ups/{hidden_id}/complete",
+                content=b"{",
+            )
+            assert complete_hidden.status_code == 404
+            assert edit_hidden.json() == complete_hidden.json()
+            stored = await staff.request("GET", f"/api/requests/{request_id}/follow-ups")
+            own_row = next(item for item in stored.json()["items"] if item["id"] == own_id)
+            assert own_row["status"] == "Pending"
+            assert own_row["description"] == DESCRIPTION
+        finally:
+            await client.aclose()
+
+    _run(_scenario)
+
+
+def test_followup_ids_reject_integers_outside_sqlite_range() -> None:
+    async def _scenario() -> None:
+        staff_id = _add_user(
+            username="hessa.demo",
+            role="staff",
+            display_name="Hessa Demo",
+            staff_label="Hessa",
+        )
+        client = await _open_client()
+        try:
+            staff = await _caller(client, "hessa.demo", "staff")
+            parent = await _staff_request(staff)
+            request_id = int(parent["id"])
+            valid = {
+                "assigned_user_id": staff_id,
+                "description": DESCRIPTION,
+                "due_date": DUE,
+            }
+            created = await staff.request(
+                "POST",
+                f"/api/requests/{request_id}/follow-ups",
+                json=valid,
+            )
+            assert created.status_code == 201
+            before = _count("SELECT COUNT(*) FROM follow_ups")
+            largest = await staff.request("PATCH", f"/api/follow-ups/{SQLITE_MAX}", json={"description": "x"})
+            assert largest.status_code == 404
+            too_big = await staff.request(
+                "PATCH",
+                f"/api/follow-ups/{SQLITE_TOO_BIG}",
+                json={"description": "x"},
+            )
+            assert too_big.status_code == 422
+            zero = await staff.request("GET", "/api/requests/0/follow-ups")
+            negative = await staff.request(
+                "POST",
+                "/api/follow-ups/-1/cancel",
+            )
+            assert zero.status_code == 422
+            assert negative.status_code == 422
+            missing_request = await staff.request(
+                "POST",
+                f"/api/requests/{SQLITE_MAX}/follow-ups",
+                json=valid,
+            )
+            assert missing_request.status_code == 404
+            huge_request = await staff.request(
+                "POST",
+                f"/api/requests/{SQLITE_TOO_BIG}/follow-ups",
+                json=valid,
+            )
+            assert huge_request.status_code == 422
+            huge_assignee = await staff.request(
+                "POST",
+                f"/api/requests/{request_id}/follow-ups",
+                json={**valid, "assigned_user_id": SQLITE_TOO_BIG},
+            )
+            assert huge_assignee.status_code == 422
+            max_assignee = await staff.request(
+                "POST",
+                f"/api/requests/{request_id}/follow-ups",
+                json={**valid, "assigned_user_id": SQLITE_MAX},
+            )
+            assert max_assignee.status_code == 422
+            assert _count("SELECT COUNT(*) FROM follow_ups") == before
+            filters = [
+                {"assigned_user_id": SQLITE_TOO_BIG},
+                {"assigned_user_id": 0},
+                {"assigned_user_id": -1},
+                {"request_id": SQLITE_TOO_BIG},
+                {"request_id": 0},
+                {"offset": -1},
+                {"offset": SQLITE_TOO_BIG},
+                {"limit": 0},
+                {"limit": SQLITE_TOO_BIG},
+            ]
+            for params in filters:
+                response = await staff.request("GET", "/api/follow-ups", params=params)
+                assert response.status_code == 422, (params, response.text)
+            max_filter = await staff.request(
+                "GET",
+                "/api/follow-ups",
+                params={"assigned_user_id": SQLITE_MAX, "request_id": SQLITE_MAX, "offset": SQLITE_MAX},
+            )
+            assert max_filter.status_code == 200, max_filter.text
+            assert max_filter.json()["items"] == []
+            assert max_filter.json()["total"] == 0
+        finally:
+            await client.aclose()
+
+    _run(_scenario)

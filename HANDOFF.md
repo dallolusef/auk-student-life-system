@@ -65,6 +65,18 @@ python -m pytest -o addopts= -q
 - Assignee eligibility is enforced by the API. SQLite does not check `users.is_active` from `follow_ups`.
 - There is still no login rate limit.
 
+### Review corrections
+
+A later commit on this branch keeps a student employee's assignee check inside the completion `UPDATE`, validates bodies only after role and resource checks, rejects integers SQLite cannot store, and opens `BEGIN` before migration DDL so a failed rebuild rolls back. On this Linux machine, after those corrections:
+
+`cd backend && .venv/bin/python -m pytest -o addopts= -q`
+
+```text
+161 passed in 21.17s
+```
+
+Not run on macOS. Frontend source was still not modified.
+
 ### Next steps (not started)
 
 Follow-up screens, reports, and any account-administration UI. Do not start those in this branch.

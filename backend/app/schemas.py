@@ -340,14 +340,24 @@ class RequestEventReadStaff(RequestEventReadStudentEmployee):
     actor_user_id: int | None = None
 
 
+# SQLite stores integers as signed 64-bit values. A wider Python int becomes
+# an OverflowError or "Python int too large to convert to SQLite INTEGER".
+SQLITE_INT_MAX = 2**63 - 1
+
+
 def _positive_user_id(value: object) -> object:
-    """Reject bools and non-integers. ``None`` is handled by the caller."""
+    """Reject bools, non-integers, and ids SQLite cannot store.
+
+    ``None`` means the field was omitted. Callers reject an explicit null.
+    """
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError("assigned_user_id must be an integer")
-    if value < 1:
-        raise ValueError("assigned_user_id must be a positive integer")
+    if value < 1 or value > SQLITE_INT_MAX:
+        raise ValueError(
+            "assigned_user_id must be an integer from 1 to 9223372036854775807"
+        )
     return value
 
 

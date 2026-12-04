@@ -38,6 +38,7 @@ from app.models import (
     utc_now,
 )
 from app.schemas import (
+    SQLITE_INT_MAX,
     FollowUpAssigneeRead,
     FollowUpCancel,
     FollowUpComplete,
@@ -115,6 +116,48 @@ def _require_reader(auth: AuthContext) -> None:
 def _require_staff(auth: AuthContext) -> None:
     if auth.role != UserRole.STAFF.value:
         raise _forbidden()
+
+
+def _require_db_id(value: int, loc: tuple[str, ...]) -> None:
+    """Reject ids SQLite cannot store before they reach the database.
+
+    ``2**63 - 1`` is the largest signed integer SQLite accepts. Zero and
+    negative values are not ids. A non-numeric path is already HTTP 422 from
+    the router, before this runs.
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1 or value > SQLITE_INT_MAX:
+        raise RequestValidationError(
+            [
+                {
+                    "type": "int_parsing_size",
+                    "loc": loc,
+                    "msg": "Input should be an integer from 1 to 9223372036854775807",
+                    "input": value,
+                }
+            ]
+        )
+
+
+def _request_body_schema(model: type[BaseModel], *, required: bool) -> dict[str, object]:
+    """Document a JSON body without letting FastAPI validate it first.
+
+    Role and resource checks run in the handler before the body is read.
+    Declaring the model as a parameter would return HTTP 422 for a forbidden
+    role. ``openapi_extra`` only affects the schema.
+    """
+    return {
+        "requestBody": {
+            "required": required,
+            "content": {
+                "application/json": {"schema": model.model_json_schema()}
+            },
+        }
+    }
+
+
+def _before_pending_transition(followup: FollowUp, auth: AuthContext) -> None:
+    """Hook immediately before the conditional update. Tests use it for races."""
+    del followup, auth
 
 
 async def _read_json_object(request: Request, *, allow_empty: bool = False) -> dict[str, object]:
@@ -288,18 +331,51 @@ def _add_event(
     )
 
 
-def _transition_pending(db: Session, followup_id: int, values: dict[str, object]) -> bool:
-    """Update one pending row. False when a concurrent change already left Pending."""
+def _transition_pending(
+    db: Session,
+    followup_id: int,
+    values: dict[str, object],
+    *,
+    assigned_user_id: int | None = None,
+) -> bool:
+    """Update one pending row.
+
+    ``assigned_user_id`` is set for a student employee so the assignment check
+    is in the same ``UPDATE`` as the status check. A reassignment that commits
+    first makes ``rowcount`` 0 and the previous assignee cannot complete.
+    Staff pass ``None`` and can complete any pending row.
+    """
+    conditions = [
+        FollowUp.id == followup_id,
+        FollowUp.status == FollowUpStatus.PENDING.value,
+    ]
+    if assigned_user_id is not None:
+        conditions.append(FollowUp.assigned_user_id == assigned_user_id)
     result = db.execute(
         update(FollowUp)
-        .where(
-            FollowUp.id == followup_id,
-            FollowUp.status == FollowUpStatus.PENDING.value,
-        )
+        .where(*conditions)
         .values(**values)
         .execution_options(synchronize_session="fetch")
     )
     return result.rowcount == 1
+
+
+def _lost_transition(db: Session, followup_id: int, auth: AuthContext) -> None:
+    """Map a zero-row conditional update to 404 or 409. No event is written.
+
+    Rollback first so the re-read sees the committed row, not this attempt.
+    A student employee who no longer holds the assignment gets the same 404
+    as a missing id. A row they can still see is no longer pending: 409.
+    """
+    db.rollback()
+    db.expire_all()
+    current = db.get(FollowUp, followup_id)
+    if current is None or (
+        auth.role == UserRole.STUDENT_EMPLOYEE.value
+        and current.assigned_user_id != auth.user_id
+    ):
+        raise _followup_not_found()
+    raise _conflict()
 
 
 def _scope_filters(auth: AuthContext) -> list[object]:
@@ -427,7 +503,7 @@ def list_followups(
     auth: AuthContext = Depends(get_auth_context),
     db: Session = Depends(get_db),
     limit: int = Query(DEFAULT_PAGE_LIMIT, ge=1, le=MAX_PAGE_LIMIT),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=SQLITE_INT_MAX),
     status_filter: FollowUpListStatus | None = Query(
         None,
         alias="status",
@@ -437,8 +513,8 @@ def list_followups(
             "due today. overdue and due_today do not overlap."
         ),
     ),
-    assigned_user_id: int | None = Query(None, ge=1),
-    request_id: int | None = Query(None, ge=1),
+    assigned_user_id: int | None = Query(None, ge=1, le=SQLITE_INT_MAX),
+    request_id: int | None = Query(None, ge=1, le=SQLITE_INT_MAX),
     due_from: date | None = Query(None, description="Inclusive due date, YYYY-MM-DD."),
     due_to: date | None = Query(None, description="Inclusive due date, YYYY-MM-DD."),
 ) -> dict[str, object]:
@@ -486,6 +562,8 @@ def list_request_followups(
     db: Session = Depends(get_db),
 ) -> dict[str, object]:
     """Follow-ups for one request, soonest due date first. Not paged."""
+    _require_reader(auth)
+    _require_db_id(request_id, ("path", "request_id"))
     record = _visible_request(db, request_id, auth)
     today = kuwait_today()
     filters: list[object] = [FollowUp.request_id == record.id]
@@ -501,7 +579,11 @@ def list_request_followups(
     return {"items": _present_many(db, rows, today), "total": len(rows)}
 
 
-@router.post("/api/requests/{request_id}/follow-ups", status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/api/requests/{request_id}/follow-ups",
+    status_code=status.HTTP_201_CREATED,
+    openapi_extra=_request_body_schema(FollowUpCreate, required=True),
+)
 async def create_followup(
     request_id: int,
     request: Request,
@@ -510,14 +592,15 @@ async def create_followup(
 ) -> dict[str, object]:
     """Create a pending follow-up. Staff only. The parent status stays put."""
     _require_staff(auth)
+    _require_db_id(request_id, ("path", "request_id"))
+    record = db.get(StudentRequest, request_id)
+    if record is None:
+        raise _request_not_found()
     raw = await _read_json_object(request)
     try:
         payload = FollowUpCreate.model_validate(raw)
     except ValidationError as exc:
         raise _validation_error(exc) from exc
-    record = db.get(StudentRequest, request_id)
-    if record is None:
-        raise _request_not_found()
     _require_assignee(db, payload.assigned_user_id)
     followup = FollowUp(
         request_id=record.id,
@@ -547,7 +630,10 @@ async def create_followup(
     return _present(followup, _load_users(db, {followup.assigned_user_id}), today)
 
 
-@router.patch("/api/follow-ups/{followup_id}")
+@router.patch(
+    "/api/follow-ups/{followup_id}",
+    openapi_extra=_request_body_schema(FollowUpUpdate, required=True),
+)
 async def update_followup(
     followup_id: int,
     request: Request,
@@ -559,16 +645,18 @@ async def update_followup(
     Sending the stored values again does not write an event and does not
     change ``updated_at``. A follow-up that is no longer pending is HTTP 409.
     A student employee who cannot see the row gets HTTP 404; one who can see
-    it gets HTTP 403.
+    it gets HTTP 403. Both of those checks happen before the body is read.
     """
+    _require_reader(auth)
+    _require_db_id(followup_id, ("path", "followup_id"))
+    followup = _visible_followup(db, followup_id, auth)
+    _require_staff(auth)
     raw = await _read_json_object(request)
     try:
         payload = FollowUpUpdate.model_validate(raw)
     except ValidationError as exc:
         raise _validation_error(exc) from exc
     _reject_explicit_nulls(payload)
-    followup = _visible_followup(db, followup_id, auth)
-    _require_staff(auth)
     if followup.status != FollowUpStatus.PENDING.value:
         raise _conflict()
 
@@ -590,9 +678,9 @@ async def update_followup(
     now = utc_now()
     values: dict[str, object] = dict(changes)
     values["updated_at"] = now
+    _before_pending_transition(followup, auth)
     if not _transition_pending(db, followup.id, values):
-        db.rollback()
-        raise _conflict()
+        _lost_transition(db, followup.id, auth)
     _add_event(
         db,
         followup=followup,
@@ -608,7 +696,10 @@ async def update_followup(
     return _present(followup, _load_users(db, {followup.assigned_user_id}), today)
 
 
-@router.post("/api/follow-ups/{followup_id}/complete")
+@router.post(
+    "/api/follow-ups/{followup_id}/complete",
+    openapi_extra=_request_body_schema(FollowUpComplete, required=True),
+)
 async def complete_followup(
     followup_id: int,
     request: Request,
@@ -619,16 +710,24 @@ async def complete_followup(
 
     The note is required. The completing account and timestamp are taken from
     the session. A second complete is HTTP 409 and does not write an event.
+    A student employee is authorized inside the ``UPDATE`` by assignee, so a
+    reassignment that lands first is HTTP 404 and writes no event.
     """
+    _require_reader(auth)
+    _require_db_id(followup_id, ("path", "followup_id"))
+    followup = _visible_followup(db, followup_id, auth)
     raw = await _read_json_object(request)
     try:
         payload = FollowUpComplete.model_validate(raw)
     except ValidationError as exc:
         raise _validation_error(exc) from exc
-    followup = _visible_followup(db, followup_id, auth)
     if followup.status != FollowUpStatus.PENDING.value:
         raise _conflict()
     now = utc_now()
+    assignee_guard = (
+        auth.user_id if auth.role == UserRole.STUDENT_EMPLOYEE.value else None
+    )
+    _before_pending_transition(followup, auth)
     if not _transition_pending(
         db,
         followup.id,
@@ -639,9 +738,9 @@ async def complete_followup(
             "completion_note": payload.completion_note,
             "updated_at": now,
         },
+        assigned_user_id=assignee_guard,
     ):
-        db.rollback()
-        raise _conflict()
+        _lost_transition(db, followup.id, auth)
     _add_event(
         db,
         followup=followup,
@@ -657,7 +756,10 @@ async def complete_followup(
     return _present(followup, _load_users(db, {followup.assigned_user_id}), today)
 
 
-@router.post("/api/follow-ups/{followup_id}/cancel")
+@router.post(
+    "/api/follow-ups/{followup_id}/cancel",
+    openapi_extra=_request_body_schema(FollowUpCancel, required=False),
+)
 async def cancel_followup(
     followup_id: int,
     request: Request,
@@ -665,16 +767,19 @@ async def cancel_followup(
     db: Session = Depends(get_db),
 ) -> dict[str, object]:
     """Cancel a pending follow-up. Staff only. It cannot be reopened."""
+    _require_reader(auth)
+    _require_db_id(followup_id, ("path", "followup_id"))
+    followup = _visible_followup(db, followup_id, auth)
+    _require_staff(auth)
     raw = await _read_json_object(request, allow_empty=True)
     try:
         FollowUpCancel.model_validate(raw)
     except ValidationError as exc:
         raise _validation_error(exc) from exc
-    followup = _visible_followup(db, followup_id, auth)
-    _require_staff(auth)
     if followup.status != FollowUpStatus.PENDING.value:
         raise _conflict()
     now = utc_now()
+    _before_pending_transition(followup, auth)
     if not _transition_pending(
         db,
         followup.id,
@@ -683,8 +788,7 @@ async def cancel_followup(
             "updated_at": now,
         },
     ):
-        db.rollback()
-        raise _conflict()
+        _lost_transition(db, followup.id, auth)
     _add_event(
         db,
         followup=followup,

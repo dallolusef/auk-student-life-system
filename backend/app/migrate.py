@@ -392,6 +392,7 @@ def _rebuild_request_events_if_needed(connection: Connection) -> None:
     FollowUp.__table__.to_metadata(metadata)
     replacement = RequestEvent.__table__.to_metadata(metadata, name="request_events_v2")
     replacement.indexes.clear()
+    connection.execute(text("DROP TABLE IF EXISTS request_events_v2"))
     replacement.create(connection)
     connection.execute(
         text(
@@ -450,6 +451,16 @@ def _event_snapshot(connection: Connection, table: str) -> list[tuple[object, ..
     )
 
 
+def _followup_links(connection: Connection, table: str) -> list[tuple[object, ...]]:
+    if table not in {"request_events", "request_events_v4"}:
+        raise ValueError(f"Unexpected event table: {table}")
+    return list(
+        connection.execute(
+            text(f"SELECT id, followup_id FROM {table} ORDER BY id")
+        ).fetchall()
+    )
+
+
 def _rebuild_request_events_for_followups(connection: Connection) -> None:
     """Expand the event-type check and add nullable ``followup_id``.
 
@@ -476,13 +487,18 @@ def _rebuild_request_events_for_followups(connection: Connection) -> None:
 
     _ensure_follow_ups_table(connection)
     old_rows = _event_snapshot(connection, "request_events")
-    followup_select = "followup_id" if "followup_id" in columns else "NULL"
+    had_followup_id = "followup_id" in columns
+    old_links = _followup_links(connection, "request_events") if had_followup_id else None
+    followup_select = "followup_id" if had_followup_id else "NULL"
     metadata = MetaData()
     User.__table__.to_metadata(metadata)
     StudentRequest.__table__.to_metadata(metadata)
     FollowUp.__table__.to_metadata(metadata)
     replacement = RequestEvent.__table__.to_metadata(metadata, name="request_events_v4")
     replacement.indexes.clear()
+    # A previous attempt that autocommitted this name must not block the rebuild.
+    # The drop is inside the DDL transaction, so a later failure restores it.
+    connection.execute(text("DROP TABLE IF EXISTS request_events_v4"))
     replacement.create(connection)
     connection.execute(
         text(
@@ -519,7 +535,10 @@ def _rebuild_request_events_for_followups(connection: Connection) -> None:
         raise RuntimeError(
             "request_events rebuild did not preserve event ids, timestamps, actors, and values"
         )
-    if followup_select == "NULL":
+    if had_followup_id:
+        if _followup_links(connection, "request_events_v4") != old_links:
+            raise RuntimeError("request_events rebuild did not preserve followup_id values")
+    else:
         linked = connection.execute(
             text("SELECT COUNT(*) FROM request_events_v4 WHERE followup_id IS NOT NULL")
         ).scalar_one()
@@ -533,6 +552,8 @@ def _rebuild_request_events_for_followups(connection: Connection) -> None:
         raise RuntimeError(
             f"request_events rebuild kept {len(swapped)} rows; expected {len(old_rows)}"
         )
+    if had_followup_id and _followup_links(connection, "request_events") != old_links:
+        raise RuntimeError("request_events rebuild lost followup_id values during rename")
     _check_integrity(connection)
 
 
@@ -633,6 +654,25 @@ def _backfill_created_events(connection: Connection) -> None:
     )
 
 
+def _ensure_ddl_transaction(connection: Connection) -> None:
+    """Open a SQLite transaction that includes DDL.
+
+    With sqlite3's legacy transaction control, ``CREATE``, ``DROP``, and
+    ``ALTER`` do not start a transaction. Each such statement commits on its
+    own unless ``BEGIN`` is already open. A rebuild that failed after an
+    autocommitted ``CREATE TABLE request_events_v4`` would leave that table
+    behind, and a failure after an autocommitted ``DROP`` would destroy
+    activity rows. ``BEGIN`` makes the copy, drop, and rename one transaction.
+    ``PRAGMA foreign_keys`` is enabled on connect, before this begins.
+    ``PRAGMA user_version`` is updated only after the rebuild, in the same
+    transaction, so a rollback leaves the previous version in place.
+    """
+    raw = connection.connection.dbapi_connection
+    if getattr(raw, "in_transaction", False):
+        return
+    connection.exec_driver_sql("BEGIN")
+
+
 def apply_schema_migrations(connection: Connection) -> None:
     """Apply versions 1, 2, 3, and 4 inside the caller's transaction.
 
@@ -641,7 +681,9 @@ def apply_schema_migrations(connection: Connection) -> None:
     a ``created`` row. ``user_version`` is raised toward 4 when it was lower.
     It is never lowered, including when it is already above 4. Version 3 does
     not write student ids or emails. Version 4 does not invent follow-ups.
+    DDL runs inside an explicit ``BEGIN`` so a failure rolls the rebuild back.
     """
+    _ensure_ddl_transaction(connection)
     current = _user_version(connection)
     _ensure_account_tables(connection)
     _apply_v1(connection)

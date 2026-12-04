@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
+import pytest
 from sqlalchemy import create_engine, text
 
 from app.database import init_db
@@ -717,10 +718,21 @@ def test_version_3_database_migrates_to_version_4_without_losing_rows(tmp_path, 
     backup = backups[0]
     with sqlite3.connect(backup) as connection:
         assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
         assert connection.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 1
         assert connection.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 1
         assert connection.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 1
         assert connection.execute("SELECT COUNT(*) FROM request_events").fetchone()[0] == 2
+        assert list(
+            connection.execute(
+                """
+                SELECT id, request_id, event_type, previous_value, new_value, actor,
+                       actor_type, actor_user_id, created_at
+                FROM request_events ORDER BY id
+                """
+            )
+        ) == list(_V3_EVENTS)
         tables = {
             row[0]
             for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -839,3 +851,205 @@ def test_version_3_database_migrates_to_version_4_without_losing_rows(tmp_path, 
     with sqlite3.connect(fresh) as connection:
         assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+
+def _event_schema(path: Path) -> tuple[object, ...]:
+    connection = sqlite3.connect(path)
+    try:
+        sql = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'request_events'"
+        ).fetchone()[0]
+        rows = list(
+            connection.execute(
+                """
+                SELECT id, request_id, event_type, previous_value, new_value, actor,
+                       actor_type, actor_user_id, created_at
+                FROM request_events ORDER BY id
+                """
+            )
+        )
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        tables = {
+            row[0]
+            for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+        return version, sql, rows, tables
+    finally:
+        connection.close()
+
+
+def test_v4_rebuild_failure_preserves_activity_and_version(tmp_path, monkeypatch) -> None:
+    db_file = tmp_path / "rollback.db"
+    _write_v3_database(db_file)
+    before = _event_schema(db_file)
+    url = "sqlite:///" + db_file.resolve().as_posix()
+    engine = create_engine(url)
+    import app.migrate as migrate_module
+
+    real = migrate_module._rebuild_request_events_for_followups
+
+    def fail_after_rebuild(connection) -> None:
+        real(connection)
+        raise RuntimeError("injected failure after follow-up rebuild")
+
+    monkeypatch.setattr(
+        migrate_module,
+        "_rebuild_request_events_for_followups",
+        fail_after_rebuild,
+    )
+    with pytest.raises(RuntimeError, match="injected failure after follow-up rebuild"):
+        with engine.begin() as connection:
+            apply_schema_migrations(connection)
+    engine.dispose()
+
+    version, sql, rows, tables = _event_schema(db_file)
+    assert version == before[0] == 3
+    assert sql == before[1]
+    assert "followup_created" not in sql
+    assert "followup_id" not in sql
+    assert rows == before[2] == list(_V3_EVENTS)
+    assert "request_events_v4" not in tables
+    assert "follow_ups" not in tables
+    with sqlite3.connect(db_file) as connection:
+        assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+    monkeypatch.undo()
+    init_db(url)
+    with sqlite3.connect(db_file) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert list(
+            connection.execute(
+                """
+                SELECT id, request_id, event_type, actor, actor_type, actor_user_id, created_at
+                FROM request_events ORDER BY id
+                """
+            )
+        ) == [(row[0], row[1], row[2], row[5], row[6], row[7], row[8]) for row in _V3_EVENTS]
+        assert connection.execute(
+            "SELECT followup_id FROM request_events ORDER BY id"
+        ).fetchall() == [(None,), (None,)]
+        assert "request_events_v4" not in {
+            row[0]
+            for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+
+
+def test_v4_rebuild_preserves_existing_followup_ids(tmp_path, monkeypatch) -> None:
+    """A table that already has followup_id but the old event check keeps those ids."""
+    db_file = tmp_path / "partial.db"
+    connection = sqlite3.connect(db_file)
+    connection.executescript(
+        """
+        PRAGMA user_version = 3;
+        CREATE TABLE users (
+            id INTEGER PRIMARY KEY,
+            username VARCHAR(32) NOT NULL,
+            display_name VARCHAR(200) NOT NULL,
+            role VARCHAR(32) NOT NULL,
+            password_hash VARCHAR(512) NOT NULL,
+            is_active BOOLEAN NOT NULL,
+            created_at DATETIME NOT NULL,
+            staff_label VARCHAR(32),
+            student_id VARCHAR(32),
+            student_email VARCHAR(254)
+        );
+        INSERT INTO users (
+            id, username, display_name, role, password_hash, is_active, created_at, staff_label
+        ) VALUES (
+            1, 'hessa.demo', 'Hessa Demo', 'staff', 'hash', 1, '2026-04-01 00:00:00', 'Hessa'
+        );
+        CREATE TABLE requests (
+            id INTEGER PRIMARY KEY,
+            student_name VARCHAR(200) NOT NULL,
+            student_id VARCHAR(32) NOT NULL,
+            student_contact VARCHAR(254) NOT NULL,
+            category VARCHAR(64) NOT NULL,
+            subject VARCHAR(200) NOT NULL,
+            description VARCHAR(4000) NOT NULL,
+            status VARCHAR(40) NOT NULL,
+            created_at DATETIME NOT NULL,
+            updated_at DATETIME NOT NULL
+        );
+        INSERT INTO requests (
+            id, student_name, student_id, student_contact, category, subject, description,
+            status, created_at, updated_at
+        ) VALUES (
+            2, 'Fictional Student', '00012345', 'fictional.student@example.test',
+            'Other Requests', 'Historical subject', 'Historical description that must stay.',
+            'Pending', '2026-05-01 08:30:00', '2026-05-01 08:30:00'
+        );
+        CREATE TABLE follow_ups (
+            id INTEGER PRIMARY KEY,
+            request_id INTEGER NOT NULL,
+            assigned_user_id INTEGER NOT NULL,
+            description TEXT NOT NULL,
+            due_date DATE NOT NULL,
+            status VARCHAR(16) NOT NULL,
+            created_by_user_id INTEGER NOT NULL,
+            created_at DATETIME NOT NULL,
+            updated_at DATETIME NOT NULL,
+            completed_at DATETIME,
+            completed_by_user_id INTEGER,
+            completion_note TEXT
+        );
+        INSERT INTO follow_ups (
+            id, request_id, assigned_user_id, description, due_date, status,
+            created_by_user_id, created_at, updated_at
+        ) VALUES (
+            5, 2, 1, 'Fictional follow-up already linked', '2026-06-16', 'Pending',
+            1, '2026-05-01 08:30:00', '2026-05-01 08:30:00'
+        );
+        CREATE TABLE request_events (
+            id INTEGER PRIMARY KEY,
+            request_id INTEGER NOT NULL,
+            event_type VARCHAR(40) NOT NULL,
+            previous_value VARCHAR(64),
+            new_value VARCHAR(64),
+            actor VARCHAR(32) NOT NULL,
+            created_at DATETIME NOT NULL,
+            actor_type VARCHAR(16) NOT NULL,
+            actor_user_id INTEGER,
+            followup_id INTEGER,
+            CONSTRAINT ck_request_events_event_type CHECK (
+                event_type IN ('created', 'assignment_changed', 'status_changed')
+            ),
+            FOREIGN KEY(request_id) REFERENCES requests (id)
+        );
+        INSERT INTO request_events (
+            id, request_id, event_type, previous_value, new_value, actor, created_at,
+            actor_type, actor_user_id, followup_id
+        ) VALUES
+            (11, 2, 'created', NULL, 'New', 'demo-system', '2026-05-01 08:30:00.000000',
+             'system', NULL, NULL),
+            (12, 2, 'created', NULL, 'New', 'demo-system', '2026-05-01 09:00:00.000000',
+             'system', NULL, 5);
+        """
+    )
+    connection.commit()
+    connection.close()
+    url = "sqlite:///" + db_file.resolve().as_posix()
+    monkeypatch.setenv("DATABASE_URL", url)
+    init_db(url)
+    with sqlite3.connect(db_file) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert connection.execute(
+            "SELECT id, followup_id, event_type, created_at FROM request_events ORDER BY id"
+        ).fetchall() == [
+            (11, None, "created", "2026-05-01 08:30:00.000000"),
+            (12, 5, "created", "2026-05-01 09:00:00.000000"),
+        ]
+        event_sql = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'request_events'"
+        ).fetchone()[0]
+        assert "followup_created" in event_sql
+        assert connection.execute(
+            "SELECT description FROM requests WHERE id = 2"
+        ).fetchone()[0] == "Historical description that must stay."
+    init_db(url)
+    with sqlite3.connect(db_file) as connection:
+        assert connection.execute(
+            "SELECT id, followup_id FROM request_events ORDER BY id"
+        ).fetchall() == [(11, None), (12, 5)]

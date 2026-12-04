@@ -603,7 +603,10 @@ function activityGetCount(fetchMock: { mock: { calls: unknown[][] } }): number {
 }
 
 function detailResponse(url: string, record = stored()) {
-  if (url.includes("/activity")) {
+  if (url.includes("/api/follow-ups/assignees")) {
+    return jsonResponse({ items: [] })
+  }
+  if (url.includes("/activity") || url.includes("/follow-ups")) {
     return jsonResponse({ items: [], total: 0 })
   }
   if (/\/api\/requests\/\d+/.test(url)) {

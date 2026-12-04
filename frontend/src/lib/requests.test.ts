@@ -552,4 +552,67 @@ describe("role-specific response shapes", () => {
       ),
     ).toBeNull()
   })
+
+  it("describes follow-up events without copying their text and rejects them for students", () => {
+    const secret = "Fictional follow-up body that must stay out of activity"
+    const note = "Fictional completion note that must stay out of activity"
+    const base = {
+      id: 9,
+      request_id: 4,
+      previous_value: null,
+      new_value: "Pending",
+      created_at: requestCore.created_at,
+      actor: "hessa.demo",
+      actor_type: "user" as const,
+      actor_user_id: 1,
+      followup_id: 3,
+    }
+    const created = { ...base, event_type: "followup_created" as const }
+    const edited = {
+      ...base,
+      id: 10,
+      event_type: "followup_edited" as const,
+      new_value: "assigned_user_id,description",
+    }
+    const completed = {
+      ...base,
+      id: 11,
+      event_type: "followup_completed" as const,
+      previous_value: "Pending",
+      new_value: "Completed",
+    }
+    const cancelled = {
+      ...base,
+      id: 12,
+      event_type: "followup_cancelled" as const,
+      previous_value: "Pending",
+      new_value: "Cancelled",
+    }
+
+    expect(parseActivityEvent(created, "staff")).toEqual(created)
+    expect(parseActivityEvent(edited, "staff")).toEqual(edited)
+    expect(parseActivityEvent(completed, "staff")).toEqual(completed)
+    expect(parseActivityEvent(cancelled, "staff")).toEqual(cancelled)
+    const withoutId = { ...created }
+    delete (withoutId as { followup_id?: number }).followup_id
+    expect(parseActivityEvent(withoutId, "staff")).toEqual(withoutId)
+    expect(parseActivityEvent(withoutId, "staff")).not.toHaveProperty("followup_id")
+    expect(parseActivityEvent({ ...created, followup_id: null }, "staff")).toEqual(withoutId)
+
+    const employee = { ...completed }
+    delete (employee as { actor_user_id?: number }).actor_user_id
+    expect(parseActivityEvent(employee, "student_employee")).toEqual(employee)
+    expect(parseActivityEvent(completed, "student_employee")).toBeNull()
+
+    for (const event of [created, edited, completed, cancelled]) {
+      expect(parseActivityEvent(event, "student")).toBeNull()
+      expect(describeActivityEvent(event)).not.toContain(secret)
+      expect(describeActivityEvent(event)).not.toContain(note)
+    }
+    expect(describeActivityEvent(created)).toBe("Follow-up #3 created")
+    expect(describeActivityEvent(edited)).toBe("Follow-up #3 edited")
+    expect(describeActivityEvent(completed)).toBe("Follow-up #3 completed")
+    expect(describeActivityEvent(cancelled)).toBe("Follow-up #3 cancelled")
+    expect(describeActivityEvent(withoutId)).toBe("Follow-up created")
+  })
 })

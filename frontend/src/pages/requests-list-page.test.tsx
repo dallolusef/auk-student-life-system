@@ -332,7 +332,10 @@ describe("Requests list", () => {
   it("opens the request detail from a row", async () => {
     const user = userEvent.setup()
     installFetch((url) => {
-      if (url.includes("/activity")) {
+      if (url.includes("/api/follow-ups/assignees")) {
+        return jsonResponse({ items: [] })
+      }
+      if (url.includes("/activity") || url.includes("/follow-ups")) {
         return jsonResponse({ items: [], total: 0 })
       }
       if (/\/api\/requests\/\d+/.test(url)) {

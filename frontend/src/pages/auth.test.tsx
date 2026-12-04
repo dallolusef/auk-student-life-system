@@ -257,6 +257,12 @@ describe("authentication", () => {
 describe("role portals", () => {
   it("shows staff navigation and management controls", async () => {
     installFetch((url) => {
+      if (url.includes("/api/follow-ups/assignees")) {
+        return jsonResponse({ items: [] })
+      }
+      if (url.includes("/follow-ups")) {
+        return jsonResponse({ items: [], total: 0 })
+      }
       if (url.includes("/activity")) {
         return jsonResponse({
           items: [
@@ -302,6 +308,9 @@ describe("role portals", () => {
     const user = userEvent.setup()
     installFetch(
       (url) => {
+        if (url.includes("/follow-ups")) {
+          return jsonResponse({ items: [], total: 0 })
+        }
         if (url.includes("/activity")) {
           return jsonResponse({
             items: [

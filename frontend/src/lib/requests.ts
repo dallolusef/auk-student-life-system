@@ -45,6 +45,10 @@ export const ACTIVITY_EVENT_TYPES = [
   "created",
   "assignment_changed",
   "status_changed",
+  "followup_created",
+  "followup_edited",
+  "followup_completed",
+  "followup_cancelled",
 ] as const
 
 export type ActivityEventType = (typeof ACTIVITY_EVENT_TYPES)[number]
@@ -159,6 +163,8 @@ export type StudentEmployeeActivityEvent = ActivityCore & {
   event_type: ActivityEventType
   actor: string
   actor_type: "system" | "user"
+  /** Present only on follow-up events. Omitted when the API leaves it null. */
+  followup_id?: number
 }
 
 /** Full activity row, including the acting account id when there is one. */
@@ -232,6 +238,21 @@ export function isActivityEventType(value: string): value is ActivityEventType {
   return (ACTIVITY_EVENT_TYPES as readonly string[]).includes(value)
 }
 
+export function isFollowUpActivityType(
+  value: string,
+): value is
+  | "followup_created"
+  | "followup_edited"
+  | "followup_completed"
+  | "followup_cancelled" {
+  return (
+    value === "followup_created" ||
+    value === "followup_edited" ||
+    value === "followup_completed" ||
+    value === "followup_cancelled"
+  )
+}
+
 export function formatAssignee(value: string | null | undefined): string {
   if (value == null || value.trim() === "") {
     return "Unassigned"
@@ -251,9 +272,26 @@ export function normalizeClarificationNote(value: string | null): string | null 
   return trimmed.length === 0 ? null : trimmed
 }
 
-export function describeActivityEvent(
-  event: Pick<ActivityEvent, "event_type" | "previous_value" | "new_value">,
-): string {
+export function describeActivityEvent(event: {
+  event_type: ActivityEventType
+  previous_value?: string | null
+  new_value?: string | null
+  followup_id?: number
+}): string {
+  if (isFollowUpActivityType(event.event_type)) {
+    const label =
+      typeof event.followup_id === "number" ? `Follow-up #${event.followup_id}` : "Follow-up"
+    if (event.event_type === "followup_created") {
+      return `${label} created`
+    }
+    if (event.event_type === "followup_edited") {
+      return `${label} edited`
+    }
+    if (event.event_type === "followup_completed") {
+      return `${label} completed`
+    }
+    return `${label} cancelled`
+  }
   if (event.event_type === "created") {
     return "Request created"
   }
@@ -749,7 +787,12 @@ const ACTIVITY_CORE_KEYS = [
   "created_at",
 ] as const
 
-const EMPLOYEE_ACTIVITY_KEYS = new Set<string>([...ACTIVITY_CORE_KEYS, "actor", "actor_type"])
+const EMPLOYEE_ACTIVITY_KEYS = new Set<string>([
+  ...ACTIVITY_CORE_KEYS,
+  "actor",
+  "actor_type",
+  "followup_id",
+])
 const STAFF_ACTIVITY_KEYS = new Set<string>([...EMPLOYEE_ACTIVITY_KEYS, "actor_user_id"])
 const STUDENT_ACTIVITY_KEYS = new Set<string>(ACTIVITY_CORE_KEYS)
 
@@ -804,8 +847,15 @@ export function parseActivityEvent(value: unknown, role?: UserRole | null): Acti
   if (!core) {
     return null
   }
+  const followupId = readFollowUpId(value)
+  if (followupId === "invalid") {
+    return null
+  }
   if (resolved === "student") {
     if (core.event_type !== "created" && core.event_type !== "status_changed") {
+      return null
+    }
+    if (followupId != null) {
       return null
     }
     if (!hasOnlyKeys(value, STUDENT_ACTIVITY_KEYS)) {
@@ -830,11 +880,18 @@ export function parseActivityEvent(value: unknown, role?: UserRole | null): Acti
     if (!hasOnlyKeys(value, EMPLOYEE_ACTIVITY_KEYS)) {
       return null
     }
-    return {
-      ...core,
-      actor: value.actor,
-      actor_type: value.actor_type,
-    }
+    return followupId == null
+      ? {
+          ...core,
+          actor: value.actor,
+          actor_type: value.actor_type,
+        }
+      : {
+          ...core,
+          actor: value.actor,
+          actor_type: value.actor_type,
+          followup_id: followupId,
+        }
   }
   if (!("actor_user_id" in value) || !isNullableInteger(value.actor_user_id)) {
     return null
@@ -842,12 +899,32 @@ export function parseActivityEvent(value: unknown, role?: UserRole | null): Acti
   if (!hasOnlyKeys(value, STAFF_ACTIVITY_KEYS)) {
     return null
   }
-  return {
-    ...core,
-    actor: value.actor,
-    actor_type: value.actor_type,
-    actor_user_id: value.actor_user_id,
+  return followupId == null
+    ? {
+        ...core,
+        actor: value.actor,
+        actor_type: value.actor_type,
+        actor_user_id: value.actor_user_id,
+      }
+    : {
+        ...core,
+        actor: value.actor,
+        actor_type: value.actor_type,
+        actor_user_id: value.actor_user_id,
+        followup_id: followupId,
+      }
+}
+
+/** Missing or null stays off the object. Any other non-id is invalid. */
+function readFollowUpId(record: Record<string, unknown>): number | null | "invalid" {
+  if (!("followup_id" in record) || record.followup_id == null) {
+    return null
   }
+  const value = record.followup_id
+  if (typeof value === "number" && Number.isInteger(value) && value >= 1) {
+    return value
+  }
+  return "invalid"
 }
 
 function parseActivityResponse(value: unknown, role: UserRole | null): ActivityResponse | null {

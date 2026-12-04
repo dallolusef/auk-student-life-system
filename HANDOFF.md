@@ -1,6 +1,42 @@
 # Handoff — Milestone 0
 
-Phase D1C.1 is the latest slice: backend follow-up management. `frontend/` source was not modified. Phase D1B, Phase D1A, Phase C2, Phase C1, Phase B3, Phase B2, Phase B1, and Phase A evidence are kept below. Verification for every phase was done on **Linux**, not macOS.
+Phase D1C.2 is the latest slice: follow-ups on the request detail page. Phase D1C.1 remains the follow-up API. Phase D1B, Phase D1A, Phase C2, Phase C1, Phase B3, Phase B2, Phase B1, and Phase A evidence are kept below. Verification for every phase was done on **Linux**, not macOS.
+
+## Phase D1C.2 — request detail follow-ups
+
+Date: 4 December 2026. Branch: `feature/d1c-follow-up-management`, added on top of `1411685875ed16f7d397704ec3ec58eae3e5229a`. Verification environment: **Linux** only (kernel 6.12.113+, x86_64, Python 3.12.3, Node.js v22.23.5, npm 10.9.9). Not run on macOS.
+
+The request page shows follow-ups between Request Management and Activity History. Staff and student employees use the Phase D1C.1 routes. Students do not render the section and do not call those routes. The backend is still the authority. This phase does not change the database schema, does not open a pull request, and does not change `main`. Dashboard counters, the global follow-up queue, new routes, and reports were not started.
+
+### What is done
+
+- `frontend/src/lib/followups.ts` calls the request list, create, assignee directory, edit, complete, and cancel routes through `apiFetch`. It checks the JSON shape, keeps due dates as `YYYY-MM-DD` strings, and uses the server's `is_overdue` and `is_due_today` flags.
+- Staff can view every follow-up on the request, add more than one, pick an assignee from `GET /api/follow-ups/assignees`, edit and reassign a pending row, complete it with a required note, and cancel it after an on-page confirmation. Student employees see only the rows the API returns, can complete a pending one, and do not get create, edit, reassign, cancel, or the assignee directory. Students see no follow-up text, note, count, or follow-up activity.
+- Description, due date, and assignee are required. The description limit is 4000 and the completion note limit is 2000. A past due date is allowed. Completed and cancelled rows are read-only. A second click is ignored by a ref lock and the button is disabled. A failed save keeps the typed text. HTTP 409 and a mutation HTTP 404 refresh the list and the activity history and do not send the change again. A response that arrives after the request id or the signed-in user changes is ignored. Saving a follow-up increments `activityVersion` and does not reload the parent request.
+- Activity accepts `followup_created`, `followup_edited`, `followup_completed`, and `followup_cancelled`. The spec text said `followup_updated`; the API writes `followup_edited`, and the page uses that name. `followup_id` may be missing, so older events still parse. The history line is `Follow-up #3 completed` (or created, edited, cancelled). It does not show the description or the note. A student response that includes a follow-up event is rejected.
+
+### Verification evidence
+
+Commands were run from this Linux machine:
+
+`cd frontend && npm test` — 8 files, 90 tests, exit 0.
+
+`cd frontend && npm run lint` — exit 0. The five warnings are the existing fast-refresh and `use-mobile` warnings. None are in the follow-up files.
+
+`cd frontend && npm run build` — exit 0. TypeScript reported no errors. Vite reported the existing warning that the main chunk is larger than 500 kB.
+
+`cd backend && .venv/bin/python -m pytest -o addopts= -q` — 161 passed, exit 0. The backend was not changed in this phase.
+
+### Known limitations
+
+- Verified on Linux only.
+- There is no dashboard counter, no global follow-up queue, and no new sidebar item. The badge still reads **Phase D1B**.
+- The page does not recompute overdue. It shows the flags from the last response.
+- Reports and account administration are not in this phase.
+
+### Next steps (not started)
+
+Dashboard follow-up counters, the global queue, reports, and account administration. Do not treat those as started.
 
 ## Phase D1C.1 — backend follow-up management
 
@@ -60,7 +96,7 @@ python -m pytest -o addopts= -q
 ### Known limitations
 
 - Verified on Linux only. The macOS steps above were not executed here.
-- The frontend activity parser accepts only `created`, `assignment_changed`, and `status_changed`, and it rejects extra keys. A request that has follow-up events will fail that parser until a later frontend phase. Requests with no follow-up events still return the previous activity shape (`followup_id` is omitted when it is null).
+- At the end of D1C.1 the frontend activity parser accepted only `created`, `assignment_changed`, and `status_changed`. D1C.2 accepts the four follow-up event types for staff and student employees and still rejects them for students. `followup_id` is omitted from the API when it is null, so older events keep their keys.
 - Reports, meetings, and account administration are not in this phase.
 - Assignee eligibility is enforced by the API. SQLite does not check `users.is_active` from `follow_ups`.
 - There is still no login rate limit.
@@ -77,9 +113,9 @@ A later commit on this branch keeps a student employee's assignee check inside t
 
 Not run on macOS. Frontend source was still not modified.
 
-### Next steps (not started)
+### Next steps
 
-Follow-up screens, reports, and any account-administration UI. Do not start those in this branch.
+The request-detail follow-up section is Phase D1C.2, recorded above. Dashboard counters, the global queue, reports, and account administration were not started here.
 
 ## Phase D1B — frontend authentication and role-based portals
 

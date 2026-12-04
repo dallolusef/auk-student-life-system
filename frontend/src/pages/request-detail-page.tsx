@@ -39,6 +39,7 @@ import {
   getRequest,
   hasAssignment,
   isAbortError,
+  isFollowUpActivityType,
   isRequestAssignee,
   isRequestStatus,
   isStaffRequest,
@@ -53,6 +54,7 @@ import {
   type RoleRequest,
 } from "@/lib/requests"
 import { canAssignRequest, canChangeStatus, canEditNote } from "@/lib/auth"
+import { RequestFollowUps } from "@/components/request-follow-ups"
 
 type DetailView =
   | { status: "loading" }
@@ -590,6 +592,15 @@ function RequestRecord({ request: initialRequest }: { request: RoleRequest }) {
       </Card>
       ) : null}
 
+      {role !== "student" ? (
+        <RequestFollowUps
+          requestId={request.id}
+          role={role}
+          userId={user?.id ?? null}
+          onChanged={() => setActivityVersion((version) => version + 1)}
+        />
+      ) : null}
+
       <ActivityHistory requestId={request.id} version={activityVersion} />
     </div>
   )
@@ -739,16 +750,17 @@ function ActivityHistory({ requestId, version }: { requestId: number; version: n
             <ol aria-label="Activity history" className="flex flex-col gap-4">
               {view.data.items.map((event) => {
                 const actor = activityRecordedBy(event)
+                const showValues = !isFollowUpActivityType(event.event_type)
                 return (
                   <li key={event.id} className="flex flex-col gap-1 border-b pb-4 last:border-b-0">
                     <p className="text-sm font-medium">{describeActivityEvent(event)}</p>
-                    {event.previous_value != null ? (
+                    {showValues && event.previous_value != null ? (
                       <p className="text-sm">
                         <span className="text-muted-foreground">Previous value: </span>
                         {event.previous_value}
                       </p>
                     ) : null}
-                    {event.new_value != null ? (
+                    {showValues && event.new_value != null ? (
                       <p className="text-sm">
                         <span className="text-muted-foreground">New value: </span>
                         {event.new_value}
